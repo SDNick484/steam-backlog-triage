@@ -105,10 +105,11 @@ jobs:
           python -m unittest -v tests.browser.test_page tests.browser.test_filters tests.browser.test_stats_page tests.browser.test_ask_page tests.browser.test_health_banner tests.browser.test_weights_page 2>&1 | tee page.log
           if grep -Ei '\.\.\. skipped|skipped=' page.log; then echo "::error::a test was skipped"; exit 1; fi
 
-  # install/alpine.sh twice (and a third time with one option changed) inside python:3.12-alpine, with apk, rc-*,
+  # install/alpine.sh four times (over an older /home/steam install, again, with options changed, and under release
+  # mode) inside python:3.12-alpine, with apk, rc-*,
   # wget and ip stubbed. Alpine is the primary target, so this runs on the real musl / BusyBox userland.
   installer:
-    name: Alpine installer, run twice (python:3.12-alpine)
+    name: Alpine installer, four runs (python:3.12-alpine)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
