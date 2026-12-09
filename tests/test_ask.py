@@ -391,12 +391,39 @@ class SettingsTests(unittest.TestCase):
 
     def test_settings_group_readable_refused(self):
         for mode in (0o644, 0o640, 0o604, 0o620):
+            if mode == 0o640 and os.getuid() == 0:
+                continue  # a root-owned 640 file is the installer's layout, accepted (the next test)
             with self.subTest(mode=oct(mode)):
                 path = self.write(f"ANTHROPIC_SEARCH_KEY={KEY}\n", mode)
                 s, line = ask.load_settings(path)
                 self.assertIsNone(s)
                 self.assertEqual(line, f"Ask: off ({path} is readable by others; chmod 600 it)")
                 self.assertNotIn(KEY, line)
+
+    def test_settings_root_owned_640_accepted_other_shared_modes_refused(self):
+        # install/alpine.sh: /etc/steam-backlog-triage/ask.env is root:<service group> 640, so the service reads it
+        # and cannot change it. Group write, or anything for others, is still refused.
+        real_stat = os.stat
+
+        def as_root(p, *a, **kw):
+            st = real_stat(p, *a, **kw)
+            if str(p).startswith(str(self.tmp)):
+                fields = list(st)
+                fields[4] = 0  # st_uid
+                return os.stat_result(fields)
+            return st
+
+        for mode, accepted in ((0o640, True), (0o600, True), (0o660, False), (0o644, False), (0o620, False)):
+            with self.subTest(mode=oct(mode)):
+                path = self.write(f"ANTHROPIC_SEARCH_KEY={KEY}\n", mode)
+                with mock.patch("ask.os.stat", as_root):
+                    s, line = ask.load_settings(path)
+                if accepted:
+                    self.assertIsNotNone(s, line)
+                    self.assertEqual(s.key, KEY)
+                else:
+                    self.assertIsNone(s)
+                    self.assertEqual(line, f"Ask: off ({path} is readable by others; chmod 600 it)")
 
     def test_key_not_in_environ_or_export_env(self):
         self.assertNotIn("ANTHROPIC_SEARCH_KEY", os.environ)

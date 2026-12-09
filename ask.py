@@ -108,7 +108,10 @@ def load_settings(path: str) -> tuple[Settings | None, str]:
         return None, f"Ask: off (no {path})"
     except OSError as e:
         return None, f"Ask: off (can't read {path}: {e.strerror})"
-    if st.st_mode & 0o066:
+    # The key is for the service user alone: mode 600 in the user's own file, or (the layout install/alpine.sh
+    # writes) root-owned and 640, so the service's group reads it and the service cannot change it. Nothing else.
+    shared = st.st_mode & 0o026 or (st.st_mode & 0o040 and st.st_uid != 0)
+    if shared:
         return None, f"Ask: off ({path} is readable by others; chmod 600 it)"
     try:
         with open(path, encoding="utf-8") as f:

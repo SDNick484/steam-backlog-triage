@@ -24,8 +24,8 @@ Standard library only. Serves:
   POST /api/ask         {"thread": [{"q": "..."}, ...]}: a plain-language question about the library, answered
                         by Claude over read-only tools (ask.py; off until ask.env has a key)
   GET  /api/run-status  run_status.json as the exporter wrote it (how the last export run ended), or null
-  GET  /healthz         "ok"
-  GET  /healthz?deep=1  200 or 503 and {"ok", "build", "last_ok", "age_seconds", "consecutive_failures"}:
+  GET  /healthz         {"status": "ok", "commit": the full SHA in COMMIT beside the code, or null}
+  GET  /healthz?deep=1  200 or 503 and {"ok", "build", "commit", "last_ok", "age_seconds", "consecutive_failures"}:
                         unhealthy when the last export failed or the last success is over 10 days old
 
 Notes, order and the score weights live in notes.json, order.json and prefs.json next to triage.json. History lives beside them:
@@ -107,8 +107,27 @@ LIBRARY_POLL_SECONDS = 30       # how often the server looks for an export that 
 BUILD_STAMP = "$Format:%h$"
 
 
+# ha-deploy's release mode (deploy/app.toml) writes COMMIT beside the code: the full SHA on the first line, then the
+# repo. The installer writes the same file from its checkout. /healthz reports it, read on every request and never
+# cached, so a deploy can tell which release answered.
+COMMIT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "COMMIT")
+
+
+def read_commit() -> str | None:
+    """The full commit in COMMIT beside the code (its first line), or None when there is no usable one."""
+    try:
+        with open(COMMIT_FILE, encoding="utf-8") as f:
+            line = f.readline(200).strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return line if re.fullmatch(r"[0-9a-f]{40}", line) else None
+
+
 def build_id() -> str:
-    """The short commit hash this server was built from, or "unknown"."""
+    """The short commit hash this server was built from, or "unknown". COMMIT wins over the stamp."""
+    commit = read_commit()
+    if commit:
+        return commit[:7]
     b = BUILD_STAMP.strip()
     if b.startswith("$Format") or not re.fullmatch(r"[0-9a-f]{4,40}", b):
         return "unknown"
@@ -499,8 +518,8 @@ class App:
             except ValueError:
                 last_ok = None
         ok = failures == 0 and age is not None and age <= STALE_SECONDS
-        return (200 if ok else 503), {"ok": ok, "build": build_id(), "last_ok": last_ok, "age_seconds": age,
-                                       "consecutive_failures": failures}
+        return (200 if ok else 503), {"ok": ok, "build": build_id(), "commit": read_commit(), "last_ok": last_ok,
+                                       "age_seconds": age, "consecutive_failures": failures}
 
 
 def read_json(path: str, default):
@@ -703,7 +722,8 @@ class Exporter:
             run = Run(persona, etag)
             try:
                 # No shell, no stdin, stdout and stderr merged. The environment is the server's
-                # own plus where to write; keys are never passed (run-export.sh reads ~/.steam-env).
+                # own plus where to write; keys are never passed (run-export.sh reads the env file itself:
+                # STEAM_ENV_FILE when the init script sets it, else ~/.steam-env).
                 proc = subprocess.Popen([self.cmd], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                         stderr=subprocess.STDOUT,
                                         env={**os.environ, "EXPORT_DIR": self.app.data_dir},
@@ -960,7 +980,7 @@ def make_handler(app: App):
                 if "1" in urllib.parse.parse_qs(self.path.partition("?")[2]).get("deep", []):
                     status, body = app.health()
                     return self.json(status, body)
-                return self.send(200, b"ok", "text/plain")
+                return self.json(200, {"status": "ok", "commit": read_commit()})
             self.json(404, {"error": "not found"})
 
         do_HEAD = do_GET

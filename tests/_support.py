@@ -150,7 +150,8 @@ class Server:
 
     def __init__(self, data_dir: Path | None = None, *, export_cmd="noop", extra: list[str] | None = None,
                  isolated: bool = False, env: dict[str, str] | None = None, page: Path | None = None,
-                 seed: bool = True, nav: list[str] | None = None, timeout_start: float = 15.0):
+                 seed: bool = True, nav: list[str] | None = None, timeout_start: float = 15.0,
+                 commit: str | None = None):
         self._tmp = Path(tempfile.mkdtemp(prefix="backlog-test-"))
         self.data = Path(data_dir) if data_dir else self._tmp / "data"
         self.data.mkdir(parents=True, exist_ok=True)
@@ -160,6 +161,8 @@ class Server:
         self.home = self._tmp / "home"
         self.home.mkdir(exist_ok=True)
         script = SERVER
+        if commit is not None:
+            isolated = True  # COMMIT goes beside a copy of the server, never into the checkout
         if isolated:
             solo = self._tmp / "solo"
             solo.mkdir()
@@ -168,6 +171,8 @@ class Server:
             for mod in ("ask.py", "backlog_query.py", "access_jwt.py"):  # backlog_server.py imports these
                 shutil.copy(ROOT / mod, solo / mod)
             script = solo / "backlog_server.py"
+            if commit is not None:
+                (solo / "COMMIT").write_text(commit)
         self.cmd = [sys.executable, str(script), "--port", str(self.port), "--bind", "127.0.0.1",
                     "--data", str(self.data)]
         if page:

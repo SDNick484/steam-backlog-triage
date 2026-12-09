@@ -1,0 +1,3 @@
+# The exporter's one optional dependency: HowLongToBeat times. install/alpine.sh and deploy/build.sh both install
+# it into the app's venv from this file. Without it the export still runs and skips HowLongToBeat.
+howlongtobeatpy==1.0.24

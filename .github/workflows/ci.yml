@@ -66,7 +66,8 @@ jobs:
             tests.test_hardening \
             tests.test_history \
             tests.test_weights \
-            tests.test_prefs 2>&1 | tee unittest.log
+            tests.test_prefs \
+            tests.test_release 2>&1 | tee unittest.log
       - name: Fail if any test was skipped
         shell: bash
         run: |
@@ -104,15 +105,28 @@ jobs:
           python -m unittest -v tests.browser.test_page tests.browser.test_filters tests.browser.test_stats_page tests.browser.test_ask_page tests.browser.test_health_banner tests.browser.test_weights_page 2>&1 | tee page.log
           if grep -Ei '\.\.\. skipped|skipped=' page.log; then echo "::error::a test was skipped"; exit 1; fi
 
-  # install/alpine.sh twice (and a third time with one option changed) inside python:3.12-alpine, with apk, rc-*,
+  # install/alpine.sh four times (over an older /home/steam install, again, with options changed, and under release
+  # mode) inside python:3.12-alpine, with apk, rc-*,
   # wget and ip stubbed. Alpine is the primary target, so this runs on the real musl / BusyBox userland.
   installer:
-    name: Alpine installer, run twice (python:3.12-alpine)
+    name: Alpine installer, four runs (python:3.12-alpine)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: docker run --rm -v "$PWD:/src:ro" python:3.12-alpine sh /src/tests/installer/check.sh
+
+  # ha-deploy's release mode (deploy/app.toml): a real adopt over an install moved from /home/steam, a deploy, and a
+  # rollback with the pinned deployer, in Alpine of the deploy host's release. It also runs `ha-deploy
+  # manifest-check`. The deploy host's registry names this job in checks=, so nothing is deployed until it passes.
+  release:
+    name: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rehearse adopt, deploy, and rollback
+        run: docker run --rm -v "$PWD:/src:ro" alpine:3.24 sh /src/deploy/rehearse.sh
 
   lint:
     name: Lint (shellcheck, py_compile, systemd-analyze)

@@ -351,16 +351,21 @@ class DeepHealth(Base):
         st.update(kw)
         (self.srv.data / "run_status.json").write_text(json.dumps(st))
 
-    def test_plain_healthz_is_unchanged(self):
+    def test_plain_healthz_is_json_with_the_commit(self):
         r = self.srv.get("/healthz")
-        self.assertEqual((r.status, r.body, r.headers["content-type"]), (200, b"ok", "text/plain"))
-        self.assertEqual(self.srv.get("/healthz?deep=0").body, b"ok")
+        self.assertEqual((r.status, r.json(), r.headers["content-type"]),
+                         (200, {"status": "ok", "commit": None}, "application/json"))
+        self.assertEqual(self.srv.get("/healthz?deep=0").json(), {"status": "ok", "commit": None})
+        # plain /healthz stays 200 when the export is stale: it says the server is up, deep=1 judges the data
+        self.write(last_ok=ago(days=30), consecutive_failures=4, error_class="steam")
+        self.assertEqual(self.srv.get("/healthz").status, 200)
 
     def test_healthy(self):
         self.write()
         code, b = self.deep()
         self.assertEqual(code, 200)
-        self.assertEqual(set(b), {"ok", "build", "last_ok", "age_seconds", "consecutive_failures"})
+        self.assertEqual(set(b), {"ok", "build", "commit", "last_ok", "age_seconds", "consecutive_failures"})
+        self.assertIsNone(b["commit"], "a plain checkout has no COMMIT")
         self.assertIs(b["ok"], True)
         self.assertEqual(b["consecutive_failures"], 0)
         self.assertTrue(3500 <= b["age_seconds"] <= 3700, b)
@@ -407,6 +412,38 @@ class DeepHealth(Base):
     def test_head_works(self):
         self.write()
         self.assertEqual(self.srv.req("HEAD", "/healthz?deep=1").status, 200)
+
+
+class CommitFile(unittest.TestCase):
+    """COMMIT beside the code (ha-deploy's release, or the installer): /healthz reports it, read per request."""
+    A, B = "a" * 40, "0123456789abcdef0123456789abcdef01234567"
+
+    def test_healthz_reports_the_commit_and_rereads_it(self):
+        with Server(commit=f"{self.A}\nSDNick484/steam-backlog-triage\n") as s:
+            self.assertEqual(s.get("/healthz").json(), {"status": "ok", "commit": self.A})
+            b = s.get("/healthz?deep=1").json()
+            self.assertEqual((b["commit"], b["build"]), (self.A, self.A[:7]))
+            commit = Path(s.cmd[1]).parent / "COMMIT"
+            commit.write_text(self.B + "\n")
+            self.assertEqual(s.get("/healthz").json()["commit"], self.B, "read on every request, not cached")
+            for junk in ("not-a-sha\n", "", self.B.upper()):
+                commit.write_text(junk)
+                self.assertIsNone(s.get("/healthz").json()["commit"], junk)
+                self.assertEqual(s.get("/healthz").status, 200)
+            commit.unlink()
+            self.assertEqual(s.get("/healthz").json(), {"status": "ok", "commit": None})
+
+    def test_commit_wins_over_the_stamp_for_the_build_id(self):
+        with tempfile.TemporaryDirectory() as t:
+            f = Path(t) / "COMMIT"
+            old_file, old_stamp = backlog_server.COMMIT_FILE, backlog_server.BUILD_STAMP
+            backlog_server.COMMIT_FILE, backlog_server.BUILD_STAMP = str(f), "abc1234"
+            try:
+                self.assertEqual(backlog_server.build_id(), "abc1234")
+                f.write_text(self.B + "\nrepo\n")
+                self.assertEqual((backlog_server.read_commit(), backlog_server.build_id()), (self.B, "0123456"))
+            finally:
+                backlog_server.COMMIT_FILE, backlog_server.BUILD_STAMP = old_file, old_stamp
 
 
 # ====================================================================== H5: build id

@@ -1,0 +1,38 @@
+#!/sbin/openrc-run
+# OpenRC service for Steam Backlog Triage. Installed as /etc/init.d/backlog-triage by install/alpine.sh and by
+# ha-deploy's release mode (deploy/app.toml). Settings live in /etc/conf.d/backlog-triage (PORT, NAV, and
+# EXPORT_SCHEDULE, which only the installer's crontab line reads), which OpenRC loads before this file.
+name="backlog-triage"
+description="Steam Backlog Triage dashboard"
+: ${PORT:=8484}
+: ${NAV:=}
+# Under ha-deploy's release mode the code is the release that /opt/steam-backlog-triage/current points at; after a
+# plain install it is in /opt/steam-backlog-triage itself.
+if [ -e /opt/steam-backlog-triage/current ]; then
+	app_dir=/opt/steam-backlog-triage/current
+else
+	app_dir=/opt/steam-backlog-triage
+fi
+# The page's Refresh button runs run-export.sh from the server: it reads the Steam key from STEAM_ENV_FILE and
+# writes into the data directory. Both are root-owned config the service user can read and not change.
+export STEAM_ENV_FILE=/etc/steam-backlog-triage/steam.env
+export HOME=/var/lib/steam-backlog-triage
+command="${app_dir}/venv/bin/python"
+command_args="${app_dir}/backlog_server.py --port ${PORT} --data /var/lib/steam-backlog-triage --ask-env /etc/steam-backlog-triage/ask.env${NAV:+ --nav ${NAV}}"
+command_user="backlog-triage:backlog-triage"
+directory="${app_dir}"
+supervisor="supervise-daemon"
+respawn_delay=5
+respawn_max=10
+respawn_period=600
+output_log="/var/log/steam-backlog-triage/dashboard.log"
+error_log="/var/log/steam-backlog-triage/dashboard.log"
+
+depend() {
+	after net
+}
+
+start_pre() {
+	checkpath -d -m 0750 -o backlog-triage:backlog-triage /var/log/steam-backlog-triage
+	checkpath -f -m 0640 -o backlog-triage:backlog-triage /var/log/steam-backlog-triage/dashboard.log
+}

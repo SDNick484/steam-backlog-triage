@@ -90,10 +90,11 @@ class Versioning(Base):
 
 class PageAndHealth(Base):
     def test_healthz(self):
-        """README, API table: GET /healthz -> "ok"."""
+        """README, API table: GET /healthz -> {"status": "ok", "commit": ...}; a checkout has no COMMIT."""
         r = self.srv.get("/healthz")
-        self.assertEqual((r.status, r.text()), (200, "ok"))
-        self.assertTrue(r.headers["content-type"].startswith("text/plain"))
+        self.assertEqual((r.status, r.json()), (200, {"status": "ok", "commit": None}))
+        self.assertTrue(r.headers["content-type"].startswith("application/json"))
+        self.assertEqual(r.headers["cache-control"], "no-store")
         self.assert_api_headers(r)
 
     def test_dashboard_page_and_alias(self):
@@ -136,7 +137,7 @@ class PageAndHealth(Base):
     def test_query_strings_are_ignored_when_routing(self):
         """backlog_server.py splits the query off before routing."""
         self.assertEqual(self.srv.get("/api/triage?x=1").status, 200)
-        self.assertEqual(self.srv.get("/healthz?probe=1").text(), "ok")
+        self.assertEqual(self.srv.get("/healthz?probe=1").json()["status"], "ok")
 
 
 class NotFound(Base):
