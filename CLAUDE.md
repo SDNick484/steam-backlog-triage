@@ -20,6 +20,8 @@ Up next order) and serves the page and its JSON API. Sibling repos: `steam-wishl
   JWT verification, stdlib
 - `run-export.sh`: the export wrapper that cron and the page's Refresh button run
 - `install/alpine.sh`: Alpine/OpenRC installer (primary target). `contrib/systemd/`: secondary
+- `deploy/`: ha-deploy release mode: `app.toml` (manifest), `build.sh`, `backlog-triage.initd` (the init script the
+  installer also installs), `requirements-hltb.txt`, and `rehearse.sh` (the CI `release` job)
 - `SCORING.md` and `tests/score_vectors.json`: the couch score spec and its parity vectors
 - `tests/`: `unittest` suites; `tests/browser/` Playwright page tests; `tests/installer/check.sh`;
   `tests/fixtures/`
@@ -48,7 +50,8 @@ Up next order) and serves the page and its JSON API. Sibling repos: `steam-wishl
 - **Ask is read-only.** No tool changes lanes, notes, order or the library, or starts an export. The
   Anthropic key lives in `ask.env`, never in `.steam-env`. Never send the SteamID, persona name, paths or
   keys to the model.
-- **A new top-level file that must ship has to be added to `install/alpine.sh` and called out in the PR.**
+- **A new top-level file that must ship has to be added to `install/alpine.sh` and `deploy/build.sh` (the
+  `tests.test_release` check compares them) and called out in the PR.**
   Some deployments copy a fixed list of files instead of running the installer, and would miss it.
 - Installers stay safe to re-run: keep config and data, remember options, replace only their own crontab
   block. Update the README in the same PR when behavior or options change.
@@ -60,7 +63,7 @@ Up next order) and serves the page and its JSON API. Sibling repos: `steam-wishl
 # Unit tests (node and openssl must be present; CI fails on any skip)
 REQUIRE_NODE=1 REQUIRE_OPENSSL=1 python3 -m unittest -v tests.test_server tests.test_export_endpoints \
   tests.test_exporter tests.test_run_export tests.test_privacy_scan tests.test_score_vectors \
-  tests.test_stats tests.test_backlog_query tests.test_access_jwt tests.test_ask tests.test_hardening
+  tests.test_stats tests.test_backlog_query tests.test_access_jwt tests.test_ask tests.test_hardening tests.test_release
 
 # Page in Chromium: pip install -r tests/browser/requirements.txt && playwright install chromium
 REQUIRE_BROWSER=1 python3 -m unittest -v tests.browser.test_page tests.browser.test_filters \

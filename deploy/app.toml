@@ -1,0 +1,36 @@
+# What ha-deploy's release mode needs to deploy this repo on every green merge to main
+# (https://github.com/SDNick484/ha-deploy, docs/contract.md). Nothing here is host specific: the health URL and the
+# pins this file must stay inside are in the deploy host's own registry.
+# deploy/rehearse.sh (the CI `release` job) runs a real adopt, deploy, and rollback with it.
+schema = 1
+service_user = "backlog-triage"
+services = ["backlog-triage"]
+# The same list as the `apk add` in install/alpine.sh (tests/test_release.py compares them). python3 and py3-pip
+# build the venv; howlongtobeatpy and its dependencies ship musl wheels, so no compiler.
+apk_packages = ["python3", "py3-pip", "tzdata", "ca-certificates", "logrotate"]
+# The library, its cache, the triage, notes, Up next order, prefs, the lane log and history, and the run status.
+# Snapshotted before every deploy and put back after a failed one. The Steam key and ask.env are not here: they
+# are root-owned config in /etc/steam-backlog-triage.
+data_dirs = ["/var/lib/steam-backlog-triage"]
+build = ["sh", "deploy/build.sh"]
+health_timeout_s = 60
+# Changes to these alone don't change what runs, so they don't need a deploy.
+ignore_paths = [
+    ".gitattributes",
+    ".github",
+    ".gitignore",
+    "CLAUDE.md",
+    "LICENSE",
+    "README.md",
+    "SCORING.md",
+    "contrib",
+    "docs",
+    "install",
+    "tests",
+]
+
+# No migrate: the server creates what it needs in the data directory when it starts. No [[cron]]: the export's
+# schedule is exact (EXPORT_SCHEDULE), so it is the installer's line in /etc/crontabs/backlog-triage, which runs
+# run-export.sh from /opt/steam-backlog-triage/current.
+[init_scripts]
+backlog-triage = "deploy/backlog-triage.initd"

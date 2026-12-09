@@ -38,7 +38,7 @@ Everything is standard-library Python, plus the optional [`howlongtobeatpy`](htt
 | `lane_log.jsonl`, `history.jsonl` | Not in the repo: the server writes them into the data directory (see [History](#history)) |
 | `SCORING.md` | How the couch score is computed (the spec other tools implement) |
 | `.gitattributes` | Marks `backlog_server.py` `export-subst`, so `git archive` fills in its build id |
-| `run-export.sh` | Wrapper for cron/systemd and the dashboard's **Refresh library** button; reads your keys from `~/.steam-env` and takes the export lock |
+| `run-export.sh` | Wrapper for cron/systemd and the dashboard's **Refresh library** button; reads your keys from `STEAM_ENV_FILE` (default `~/.steam-env`) and takes the export lock |
 | `install/alpine.sh` | Installer for Alpine Linux (OpenRC); works well in a small Proxmox LXC |
 | `contrib/systemd/` | Service and timer units for systemd hosts |
 | `tests/`, `.github/` | Tests and CI (see [Tests and CI](#tests-and-ci)) |
@@ -76,15 +76,17 @@ STEAM_PROFILE=7656119XXXXXXXXXX STEAM_API_KEY=your_key sh install/alpine.sh
 ```
 
 The installer sets up:
-- an unprivileged `steam` user
-- the code in `/opt/steam-backlog-triage`, with a venv for HowLongToBeat lookups
-- your keys in `/home/steam/.steam-env` (mode 600)
-- an empty settings file for [Ask](#ai-search-ask) at `/home/steam/.config/backlog-triage/ask.env` (mode 600), created once and never overwritten
-- a weekly export (Mondays 04:15), added as its own marked block in the `steam` user's crontab
-- [log rotation](#log-rotation) for the app's own two log files, in `/etc/logrotate.d/steam-backlog-triage`
-- the dashboard as an OpenRC service on port 8484
+- an unprivileged system user, `backlog-triage`, with no login shell
+- the code in `/opt/steam-backlog-triage`, with a venv for HowLongToBeat lookups (`deploy/requirements-hltb.txt`)
+- the data (library, triage, notes, history) in `/var/lib/steam-backlog-triage`, owned by that user
+- your keys in `/etc/steam-backlog-triage/steam.env`, `root:backlog-triage`, mode 640: the service reads it and cannot change it
+- an empty settings file for [Ask](#ai-search-ask) at `/etc/steam-backlog-triage/ask.env` (the same owner and mode), created once and never overwritten
+- the options below in `/etc/conf.d/backlog-triage`
+- a weekly export (Mondays 04:15), added as its own marked block in `/etc/crontabs/backlog-triage`
+- [log rotation](#log-rotation) for the app's own two log files in `/var/log/steam-backlog-triage`, in `/etc/logrotate.d/steam-backlog-triage`
+- the dashboard as an OpenRC service, `backlog-triage`, on port 8484 (`deploy/backlog-triage.initd`)
 
-Re-running the installer updates the code and keeps your settings and data. It also remembers the options below, so pass one again only to change it. Other options:
+Re-running the installer updates the code and keeps your settings and data. It also remembers the options below in `/etc/conf.d/backlog-triage`, so pass one again only to change it; a re-run changes only the options given to it. Other options:
 - `PORT`: the dashboard's port.
 - `EXPORT_SCHEDULE`: a cron expression for the export.
 - `TZ_NAME`: sets the system time zone.
@@ -93,8 +95,36 @@ Re-running the installer updates the code and keeps your settings and data. It a
 Start the first export without waiting for the schedule:
 
 ```sh
-su steam -c /opt/steam-backlog-triage/run-export.sh
+su -s /bin/sh backlog-triage -c 'STEAM_ENV_FILE=/etc/steam-backlog-triage/steam.env EXPORT_DIR=/var/lib/steam-backlog-triage /opt/steam-backlog-triage/run-export.sh'
 ```
+
+Under [release mode](#release-mode-ha-deploy) the code is in `/opt/steam-backlog-triage/current`, so use that path instead.
+
+### Moving from /home/steam
+
+Older versions of the installer ran the app as a `steam` user, shared with [Steam Wishlist Deals](https://github.com/SDNick484/steam-wishlist-deals), and kept everything under `/home/steam`. The first run of this installer moves it, once:
+
+- It stops the service, then copies this app's own files from `/home/steam/exports` into `/var/lib/steam-backlog-triage`: `steam_backlog.json`, its cache, `triage.json`, `notes.json`, `order.json`, `prefs.json`, `lane_log.jsonl`, `history.jsonl`, and `export-last.log`. A file that is already there is never overwritten.
+- It does not copy `run_status.json` or `ask_log.jsonl`: both apps wrote files of those names into the same directory, so they may be the other app's. The next export writes a fresh `run_status.json`.
+- It copies `/home/steam/.steam-env` to `/etc/steam-backlog-triage/steam.env` and `/home/steam/.config/backlog-triage/ask.env` to `/etc/steam-backlog-triage/ask.env`, unless those exist.
+- It takes `PORT`, `NAV`, and `EXPORT_SCHEDULE` from `/etc/steam-backlog-triage.conf` into `/etc/conf.d/backlog-triage`.
+- It removes the export's marked block from `/etc/crontabs/steam` (the other lines, including Steam Wishlist Deals' block, stay) and writes it, with the same schedule, into `/etc/crontabs/backlog-triage`.
+- It marks the move done in `/var/lib/steam-backlog-triage/.moved-from-home-steam`, so a later run never copies again.
+
+`/home/steam`, the `steam` user, and `/etc/steam-backlog-triage.conf` are left exactly as they were, so the older install can be put back. Once the new install has run an export and you are happy with it, you can remove this app's files from `/home/steam` by hand. The `steam` user stays while Steam Wishlist Deals uses it.
+
+## Release mode (ha-deploy)
+
+[ha-deploy](https://github.com/SDNick484/ha-deploy)'s release mode can deploy every green merge to `main` on its own, with a snapshot of the data and an automatic rollback. What it reads from this repo:
+
+- `deploy/app.toml`: the manifest. Service `backlog-triage`, user `backlog-triage`, data `/var/lib/steam-backlog-triage`, the packages the installer installs, and no cron jobs: the export's schedule stays the installer's crontab line, which runs `run-export.sh` from `/opt/steam-backlog-triage/current` once that exists.
+- `deploy/build.sh`: builds one release without root: a `venv --copies` with howlongtobeatpy, and the files the installer installs. Releases go to `/opt/steam-backlog-triage/releases/<sha>`.
+- `deploy/backlog-triage.initd`: the init script. It runs the server from `/opt/steam-backlog-triage/current` when that exists, else from `/opt/steam-backlog-triage`.
+- `/healthz`: `{"status": "ok", "commit": "<sha>"}`, the first line of `COMMIT` beside the code, read on every request. The registry's health URL is the plain `/healthz` on loopback (`http://127.0.0.1:<PORT>/healthz`), not `?deep=1`, whose 503 means the library is stale, which a rollback cannot fix.
+
+The CI `release` job (`deploy/rehearse.sh`) runs the real deployer in Alpine: it lays out an older `/home/steam` install, runs the installer over it, adopts the result, deploys a second commit, and rolls back a third that cannot start.
+
+To move an install to release mode, run this installer first (it does the [move from /home/steam](#moving-from-homesteam) and starts the service from `/opt/steam-backlog-triage`), then adopt it with ha-deploy. Once `/opt/steam-backlog-triage/current` exists, the installer leaves the code, the init script, and the running service alone: it still installs packages, keeps the user, the config, the crontab line, and log rotation, and says the app is deployed by ha-deploy. A change to `PORT` or `NAV` then needs `rc-service backlog-triage restart`. After adoption, everything in `/opt/steam-backlog-triage` other than `releases` and `current` is unused and can be removed.
 
 ## systemd hosts
 
@@ -118,13 +148,13 @@ When the page is served by `backlog_server.py` its header always shows **Backlog
 The server has no login.
 - **Keep it private:** bind it to your LAN or a VPN (Tailscale, WireGuard), or put it behind an authenticating reverse proxy such as Cloudflare Tunnel + Access.
 - **Don't expose it directly.** Anyone who can reach it can change triage marks or replace the library.
-- **Keys stay on the server.** They live only in `~/.steam-env` (Steam) and `ask.env` (Ask) and are never sent to the page. The export never sees the Anthropic key.
+- **Keys stay on the server.** They live only in `steam.env` (Steam) and `ask.env` (Ask), root-owned in `/etc/steam-backlog-triage` on Alpine, and are never sent to the page. The export never sees the Anthropic key.
 - **Cross-site requests are refused.** Every `PUT`, `POST` and `DELETE` answers `403 {"error": "cross-site request refused"}` when the browser says another site sent it: an `Origin` header whose host is not the request's `Host`, or `Sec-Fetch-Site: cross-site`. A request with neither header (curl, cron, the MCP server's client) is not affected, and neither is the page itself. Ask makes the same check, with its own message. This stops a web page you visit from changing your triage marks or starting an export through your browser; it is not a login.
 - **Response headers.** Every response, errors and `304`s included, carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin` and `Content-Security-Policy: frame-ancestors 'none'` (the page can't be framed). There is no `script-src` policy: the page is one file with inline script.
 
 ## Log rotation
 
-On Alpine the installer adds `logrotate` and writes `/etc/logrotate.d/steam-backlog-triage`, covering only this app's two files, `~/logs/dashboard.log` and `~/logs/backlog.log` (the cron export's output): weekly, 8 kept, compressed, `copytruncate` since both stay open. Re-running the installer rewrites that one file and touches no other logrotate config. Alpine runs logrotate from its daily periodic job. On other systems, rotate those files however you rotate logs.
+On Alpine the installer adds `logrotate` and writes `/etc/logrotate.d/steam-backlog-triage`, covering only this app's two files, `/var/log/steam-backlog-triage/dashboard.log` and `/var/log/steam-backlog-triage/backlog.log` (the cron export's output): weekly, 8 kept, compressed, `copytruncate` since both stay open. Re-running the installer rewrites that one file and touches no other logrotate config. Alpine runs logrotate from its daily periodic job. On other systems, rotate those files however you rotate logs.
 
 ## Stale or failed exports
 
@@ -140,13 +170,13 @@ The page shows one dismissible banner when the last run failed (*Library data la
 
 ### Deep health check
 
-`GET /healthz` still answers plain `ok`. `GET /healthz?deep=1` answers `200` or `503` with JSON:
+`GET /healthz` answers `200` and `{"status": "ok", "commit": "<sha>"}` whenever the server is up: `commit` is the first line of `COMMIT` beside the code (written by ha-deploy's release mode, or by the installer from its git checkout), read on every request, or `null` without one. `GET /healthz?deep=1` answers `200` or `503` with JSON:
 
 ```json
-{"ok": true, "build": "a1b2c3d", "last_ok": "2026-11-10T04:15:41Z", "age_seconds": 52000, "consecutive_failures": 0}
+{"ok": true, "build": "a1b2c3d", "commit": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678", "last_ok": "2026-11-10T04:15:41Z", "age_seconds": 52000, "consecutive_failures": 0}
 ```
 
-`ok` is true when the last run succeeded (`consecutive_failures` is 0) and `last_ok` is at most 10 days old. Without `run_status.json`, `last_ok` falls back to the library file's modification time; with no library either, `last_ok` and `age_seconds` are `null` and `ok` is false. `build` is the short commit the server was installed from: the installer stamps it into the installed copy of `backlog_server.py` when it runs from a git checkout, and a copy from `git archive` carries it too (`.gitattributes` marks the file `export-subst`). Anywhere else it is `unknown`.
+`ok` is true when the last run succeeded (`consecutive_failures` is 0) and `last_ok` is at most 10 days old. Without `run_status.json`, `last_ok` falls back to the library file's modification time; with no library either, `last_ok` and `age_seconds` are `null` and `ok` is false. `build` is the short commit the server was installed from: the first 7 characters of `COMMIT` when there is one; otherwise the installer stamps it into the installed copy of `backlog_server.py` when it runs from a git checkout, and a copy from `git archive` carries it too (`.gitattributes` marks the file `export-subst`). Anywhere else it is `unknown`.
 
 A Home Assistant REST sensor (host is a placeholder; the endpoint needs no login, so keep it on your LAN):
 
@@ -182,11 +212,11 @@ Every response carries `X-Backlog-Server: 1` and `X-Backlog-Api: 2` (and the hea
 | POST | `/api/export` | Start an export in the background: 202, or 409 if one is already running. The request needs `Content-Type: application/json` (415 otherwise) |
 | GET | `/api/export/status` | The running or last export: `state`, `phase`, `progress`, recent redacted log lines, and whether the library changed |
 | GET | `/api/run-status` | `run_status.json`: how the last export run ended (see [Stale or failed exports](#stale-or-failed-exports)), or `null` |
-| GET | `/healthz` | `ok`; with `?deep=1`, 200 or 503 and JSON: `ok`, `build`, `last_ok`, `age_seconds`, `consecutive_failures` |
+| GET | `/healthz` | `{"status": "ok", "commit": ...}`; with `?deep=1`, 200 or 503 and JSON: `ok`, `build`, `commit`, `last_ok`, `age_seconds`, `consecutive_failures` |
 
 **ETags.** The library, triage, notes, order and history responses carry an `ETag`, and send `304 Not Modified` when you send a matching `If-None-Match`. A PUT to triage, notes or order may send `If-Match` with an ETag from an earlier GET; if the resource has changed since, the server answers `412` with the current ETag and writes nothing. Without `If-Match` a PUT works as it always did, which is how the page uses them. Each successful PUT also returns the value it replaced as `previous`.
 
-**Exports.** `POST /api/export` runs `run-export.sh` (or `--export-cmd PATH`) as a child process, one run at a time. The server never sees your keys; `run-export.sh` reads `~/.steam-env` itself, so the server's user needs a `HOME` that points at the directory holding it. A run takes a lock on `<data>/.export.lock`, so a cron export counts as a running export too: the status shows it with `origin: "external"`, and a POST gets 409. Cron and the server must therefore use the same data directory. Log lines in the status are redacted (SteamID, key parameters, paths, IP addresses); the full output stays in `export-last.log` in the data directory (mode 600). A run over `--export-timeout` seconds (default 10800) is stopped with SIGINT, then SIGTERM, then SIGKILL, so the exporter can save its cache. A server with no export command answers 501.
+**Exports.** `POST /api/export` runs `run-export.sh` (or `--export-cmd PATH`) as a child process, one run at a time. The server never sees your keys; `run-export.sh` reads the env file itself: `STEAM_ENV_FILE` when set (the init script sets it to `/etc/steam-backlog-triage/steam.env`), else `~/.steam-env`, so the server's user needs one of the two. A run takes a lock on `<data>/.export.lock`, so a cron export counts as a running export too: the status shows it with `origin: "external"`, and a POST gets 409. Cron and the server must therefore use the same data directory. Log lines in the status are redacted (SteamID, key parameters, paths, IP addresses); the full output stays in `export-last.log` in the data directory (mode 600). A run over `--export-timeout` seconds (default 10800) is stopped with SIGINT, then SIGTERM, then SIGKILL, so the exporter can save its cache. A server with no export command answers 501.
 
 The couch-score weights are saved in `prefs.json` in the data directory; the server is its only writer. A missing file means every weight is 1, and a file that can't be read, or a weight in it that isn't valid, is replaced by 1 (with one line in the server log naming what was wrong). Ask ranks with the saved weights.
 
@@ -205,7 +235,7 @@ The counts are computed with the same rules as the page: *backlog* is not played
 
 **Starts when you deploy.** There is no backfill: history begins the day this version first records something. Until 7 days are recorded the Trend section says "Collecting since <date>" and shows today's numbers instead of lines. The *Finished* list works from the first lane change; it lists games whose latest change was to Done and that are still Done. Day rows use the server's local midnight; the page shows lane changes in your browser's time zone. The library has no "date added" field, so *Added* is how much the library grew between recorded days.
 
-**Back up** (they are plain text, and not recoverable once lost): copy `lane_log.jsonl` and `history.jsonl` along with `triage.json`, `notes.json` and `order.json`, for example `cp -a ~/exports/*.json ~/exports/*.jsonl /path/to/backup/` (`~/exports` is the default data directory; use yours). To read the newest line of each: `tail -n 1 lane_log.jsonl history.jsonl`.
+**Back up** (they are plain text, and not recoverable once lost): copy `lane_log.jsonl` and `history.jsonl` along with `triage.json`, `notes.json` and `order.json`, for example `cp -a /var/lib/steam-backlog-triage/*.json /var/lib/steam-backlog-triage/*.jsonl /path/to/backup/` (the Alpine installer's data directory; `~/exports` without it). To read the newest line of each: `tail -n 1 lane_log.jsonl history.jsonl`.
 
 ## AI search (Ask)
 
@@ -218,10 +248,10 @@ Ask can filter and count by Steam tags ("Metroidvanias under 10 hours", "how man
 **Setup**
 
 1. In the Anthropic Console, create an API key, ideally in its own workspace with a monthly spend limit.
-2. Edit the settings file the installer created and fill in the lines below: `vim /home/steam/.config/backlog-triage/ask.env`. Type the key into the file yourself; don't paste it into a chat, a ticket or a shell command line.
+2. Edit the settings file the installer created and fill in the lines below: `vim /etc/steam-backlog-triage/ask.env` (as root). Type the key into the file yourself; don't paste it into a chat, a ticket or a shell command line.
 3. Run `rc-service backlog-triage restart`.
 
-The file is `KEY=VALUE` lines; quotes are optional and `#` starts a comment. The server refuses to read it if group or others can read or write it (`chmod 600`). The installer creates it empty and never touches an existing one, so re-running the installer keeps your settings. If you don't use the installer, pass `--ask-env PATH` to `backlog_server.py` (default `~/.config/backlog-triage/ask.env`).
+The file is `KEY=VALUE` lines; quotes are optional and `#` starts a comment. The server refuses to read it if others can read or write it, or if the group can write it; the group may read it only when the file is owned by root (the installer's `root:backlog-triage`, mode 640). Without the installer, `chmod 600` it. The installer creates it empty and never touches an existing one, so re-running the installer keeps your settings. If you don't use the installer, pass `--ask-env PATH` to `backlog_server.py` (default `~/.config/backlog-triage/ask.env`).
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -298,7 +328,8 @@ What each part checks:
 - **Score parity** runs the page's `score()` under node against `tests/score_vectors.json`. In CI a missing node is a failure, not a skip.
 - **Hardening tests** (`tests.test_hardening`): the same-origin guard on every mutating route, the response headers on 200, 304, 403, 404 and error pages, the exporter's `run_status.json` (shape, classification, `last_ok` kept on failure), the deep health matrix and the build id (including a `git archive` of a temp repo). The browser test for the banner covers failed, stale, both, healthy and dismissed.
 - **Page test** loads `backlog.html` in Chromium with no console errors, checks that lanes, the Up next order and notes persist across a second load, and that **Refresh library** runs a stub export and reloads.
-- **Installer test** runs `install/alpine.sh` in `python:3.12-alpine` twice (and a third time with one option changed): `~/.steam-env`, `ask.env` and the saved options are kept, the Ask modules are installed and import, there is exactly one `BEGIN`/`END` cron block, and unrelated cron lines survive. It also checks the logrotate file (present, its content, rewritten identically, no other logrotate file touched) and the build stamp.
+- **Installer test** runs `install/alpine.sh` in `python:3.12-alpine` four times over an older `/home/steam` install: the move (this app's files copied, the shared `run_status.json` not, `/home/steam` untouched, the crontab block moved and Steam Wishlist Deals' kept), then re-runs that keep `steam.env`, `ask.env`, and `/etc/conf.d/backlog-triage`, never repeat the move, and change only the options given, and a run under release mode that leaves the code, the init script, and the service alone. It also checks the owners and modes, the crontab line (run against a stand-in), the logrotate file, `COMMIT`, and the build stamp.
+- **Release tests** (`tests.test_release`) keep `deploy/app.toml`, `deploy/build.sh`, and `deploy/backlog-triage.initd` in step with the installer. The **release** job (`deploy/rehearse.sh`) runs the real ha-deploy adopt, deploy, and rollback in `alpine:3.24`.
 - **MCP contract tests**: CI checks out [`mcp-server-steam-backlog`](https://github.com/SDNick484/mcp-server-steam-backlog) at a pinned commit and runs its `tests/test_contract.py` against this checkout's server (`BACKLOG_CHECKOUT`, `BACKLOG_REQUIRE_REAL=1`). A weekly run does the same against that repo's `main`. Bump `MCP_PINNED_REF` in `.github/workflows/ci.yml` when the contract changes.
 
 CI runs on pushes to `main`, pull requests, weekly, and on demand. The unit tests run on Python 3.11 to 3.14; the other jobs use one version. Every third-party action is pinned to a full commit SHA with its version in a comment, and Dependabot updates them weekly, along with the test-only Playwright pin in `tests/browser/requirements.txt`.
