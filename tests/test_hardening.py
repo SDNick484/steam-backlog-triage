@@ -251,6 +251,28 @@ class ExporterRunStatus(unittest.TestCase):
         self.assertEqual((st["error_class"], st["consecutive_failures"], st["last_ok"]), ("details", 1, None))
         self.assertTrue((self.dir / "steam_backlog.json").exists(), "the library is still written")
 
+    def test_a_403_or_429_on_the_keyless_reviews_call_never_aborts_the_export(self):
+        """The reviews call sends no key, so a 401, 403 or 429 is one failed request, not a rejected key."""
+        for status in (401, 403, 429):
+            with self.subTest(status=status):
+                for g in self.mock.games:
+                    self.mock.reviews[g["appid"]] = [(status, b"", {})]
+                p = self.run_ex("--details")
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertNotIn("rejected the API key", p.stderr)
+                self.assertIn("Stopping the reviews step", p.stderr)
+                st = self.status()
+                self.assertEqual(st["error_class"], "details")
+                self.assertTrue((self.dir / "steam_backlog.json").exists(), "the library is still written")
+
+    def test_one_403_on_the_reviews_call_is_a_single_failure_and_the_run_stays_clean(self):
+        self.mock.reviews[self.mock.games[0]["appid"]] = [(403, b"", {})]
+        p = self.run_ex("--details")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("Stopping the reviews step", p.stderr)
+        st = self.status()
+        self.assertEqual((st["error_class"], st["consecutive_failures"]), (None, 0))
+
     def test_a_failing_hltb_step_is_class_hltb(self):
         fake = self.dir / "fakehltb"
         fake.mkdir()

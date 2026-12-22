@@ -65,7 +65,7 @@ TTL_PROTON = 7
 TTL_REVIEWS = 30
 TTL_TAGS = 30
 TTL_TAGLIST = 30
-REVIEWS_INTERVAL = 3.0  # seconds between review requests: the store rate-limits this endpoint hard
+REVIEWS_INTERVAL = 3.0  # seconds between review requests: keyless calls to the Web API share a low, undocumented limit
 REVIEWS_MAX_FAILURES = 5  # failures in a row before the reviews step gives up for this run
 TAGS_MAX = 10  # user tags kept per game: Steam's own order, which is by vote weight
 TAGS_BATCH = 50  # app ids per GetItems call (the store answers 200 and refuses 400)
@@ -103,8 +103,13 @@ class RateLimiter:
             self._next = now + self.interval
 
 
-def http_json(url: str, limiter: RateLimiter | None = None, retries: int = 4):
-    """GET a URL and parse JSON. Backs off on 429/5xx. Returns None on 4xx other than 429."""
+def http_json(url: str, limiter: RateLimiter | None = None, retries: int = 4, keyless: bool = False):
+    """GET a URL and parse JSON. Backs off on 429/5xx. Returns None on 4xx other than 429.
+
+    `keyless` is for a call that sends no Steam key to api.steampowered.com. There a 401 or 403 is not a rejected
+    key, so it must not end the export: it returns None like any other refused request. A 429 or 5xx that is
+    still there after the last attempt also returns None instead of raising, so the caller counts it as one
+    failed request."""
     delay = 5.0
     for attempt in range(retries + 1):
         if limiter:
@@ -119,13 +124,16 @@ def http_json(url: str, limiter: RateLimiter | None = None, retries: int = 4):
         except urllib.error.HTTPError as e:
             if e.code == 429 or e.code >= 500:
                 if attempt == retries:
+                    if keyless:
+                        log(f"  HTTP {e.code} from {urllib.parse.urlparse(url).netloc}")
+                        return None
                     raise
                 wait = float(e.headers.get("Retry-After") or delay)
                 log(f"  HTTP {e.code} from {urllib.parse.urlparse(url).netloc}; waiting {wait:.0f}s")
                 time.sleep(wait)
                 delay = min(delay * 2, 120)
                 continue
-            if e.code in (401, 403) and "api.steampowered.com" in url:
+            if e.code in (401, 403) and "api.steampowered.com" in url and not keyless:
                 raise SystemExit(
                     "Steam rejected the API key (HTTP %d). Check STEAM_API_KEY / --key." % e.code
                 )
@@ -300,14 +308,19 @@ def fetch_details(appid: int, limiter: RateLimiter) -> dict | None:
 def fetch_reviews(appid: int, limiter: RateLimiter, retries: int = 0) -> dict | None:
     """Steam user-review summary. Returns {'total','positive','desc'}; None on network trouble.
 
-    Uses the store's appreviews endpoint with num_per_page=0, so only the summary comes back (no key needed).
+    Uses the Web API's IUserReviewsService/GetAppReviews with num_per_page=1 (0 is not honoured), so only one
+    review comes back beside the summary. No key is sent: the method works without one, and a keyless call
+    must never be able to look like a rejected key. purchase_type=1 is "all" (0 is Steam purchases only).
+    An unknown app id answers 200 with an empty `response`, which is a real answer: total 0. A reply that has
+    no `response` object at all is not Steam's shape, so it counts as trouble and is not cached.
     'desc' is Steam's own label ('Very Positive', ...) or null; a game with no reviews has total 0.
     """
-    q = urllib.parse.urlencode({"json": 1, "num_per_page": 0, "language": "all", "purchase_type": "all"})
-    data = http_json(f"{STORE_BASE}/appreviews/{appid}?{q}", limiter, retries=retries)
-    if data is None:
-        return None  # network trouble: don't cache, try again next run
-    summary = data.get("query_summary") if isinstance(data, dict) else None
+    q = urllib.parse.urlencode({"appid": appid, "num_per_page": 1, "purchase_type": 1})
+    data = http_json(f"{API_BASE}/IUserReviewsService/GetAppReviews/v1/?{q}", limiter, retries=retries, keyless=True)
+    resp = data.get("response") if isinstance(data, dict) else None
+    if not isinstance(resp, dict):
+        return None  # network trouble or not Steam's shape: don't cache, try again next run
+    summary = resp.get("query_summary")
     summary = summary if isinstance(summary, dict) else {}
 
     def count(v):
@@ -679,11 +692,11 @@ def run(args: argparse.Namespace, track: RunTracker) -> None:
             # Store tags: batched, so one request covers TAGS_BATCH games. Cached for TTL_TAGS days.
             update_tags(appids, cache, RateLimiter(TAGS_INTERVAL))
 
-            # Steam user reviews: a separate, lighter endpoint, but still be polite. Cached for TTL_REVIEWS days.
+            # Steam user reviews: IUserReviewsService on the Web API, called without a key. Cached for TTL_REVIEWS days.
             reviews_limiter = RateLimiter(REVIEWS_INTERVAL)
 
-            # If Steam starts answering these requests with errors or pages that aren't JSON (it rate-limits the
-            # store), stop after a few failures in a row. Games already fetched are cached, failed ones are not,
+            # If Steam starts answering these requests with errors or pages that aren't JSON (keyless calls share
+            # a low rate limit and answer 429 when it is hit), stop after a few failures in a row. Games already fetched are cached, failed ones are not,
             # so the next run carries on where this one stopped.
             streak = FailureStreak(REVIEWS_MAX_FAILURES)
             fetched = {"n": 0}
@@ -697,7 +710,7 @@ def run(args: argparse.Namespace, track: RunTracker) -> None:
                     fetched["n"] += 1
                 if streak.record(r is not None):
                     log(f"Store reviews: {REVIEWS_MAX_FAILURES} requests in a row failed, which usually means Steam is "
-                        "rate limiting this address. Stopping the reviews step; the rest are fetched on the next run.")
+                        "rate limiting keyless review requests from this address. Stopping the reviews step; the rest are fetched on the next run.")
 
             todo = [a for a in appids if cache.get("reviews", a, TTL_REVIEWS) is None]
             if todo:

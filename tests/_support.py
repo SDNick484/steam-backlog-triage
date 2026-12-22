@@ -287,6 +287,7 @@ class MockSteam:
         self.tag_batches: list[list[int]] = []
         self.hits: dict[str, int] = {}
         self.paths: list[str] = []
+        self.queries: list[tuple[str, dict]] = []  # (path, parsed query string) of every request
         self._mu = threading.Lock()
         self.gate: threading.Event | None = None  # when set, "deck" answers wait for it (see wait_started)
         self.started = threading.Event()
@@ -347,13 +348,14 @@ class MockSteam:
             route = "tags"
         elif u.path.endswith("/IStoreService/GetTagList/v1/"):
             route = "taglist"
-        elif u.path.startswith("/appreviews/"):
-            route, appid = "reviews", int(u.path.rsplit("/", 1)[1])
+        elif u.path.endswith("/IUserReviewsService/GetAppReviews/v1/"):
+            route, appid = "reviews", int(q["appid"][0])
         elif u.path.startswith("/api/v1/reports/summaries/"):
             route, appid = "proton", int(u.path.rsplit("/", 1)[1].split(".")[0])
         key = route if appid is None else f"{route}:{appid}"
         with self._mu:
             self.paths.append(u.path)
+            self.queries.append((u.path, q))
             if key:
                 self.hits[key] = self.hits.get(key, 0) + 1
         if route == "persona":
@@ -406,9 +408,10 @@ class MockSteam:
             canned = self._canned(self.reviews, appid, key)
             if canned:
                 return self._send(h, *canned)
-            return self._send(h, 200, {"success": 1, "query_summary": {
-                "num_reviews": 0, "review_score": 8, "review_score_desc": "Very Positive",
-                "total_positive": 90, "total_negative": 10, "total_reviews": 100}, "reviews": []})
+            return self._send(h, 200, {"response": {"query_summary": {
+                "num_reviews": 1, "review_score": 8, "review_score_desc": "Very Positive",
+                "total_positive": 90, "total_negative": 10, "total_reviews": 100}, "reviews": [],
+                "cursor": "*", "day_range_used": 0, "total_matching": 100}})
         if route == "proton":
             canned = self._canned(self.proton, appid, key)
             if canned:
