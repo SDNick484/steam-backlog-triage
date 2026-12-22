@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -352,6 +353,15 @@ class StoreDetails(ExporterCase):
         self.assertEqual(by[2003]["reviews"], {"total": 0, "pct": None, "desc": "No user reviews"})
         self.assertEqual(by[2001]["reviews"], {"total": 100, "pct": 90, "desc": "Very Positive"})
 
+    def test_the_reviews_call_goes_to_the_web_api_without_the_key(self):
+        self.ok("--details")
+        asked = [(path, q) for path, q in self.mock.queries if path.endswith("/IUserReviewsService/GetAppReviews/v1/")]
+        self.assertEqual(len(asked), 4)
+        for path, q in asked:
+            self.assertNotIn("key", q)
+            self.assertEqual((q["num_per_page"], q["purchase_type"]), (["1"], ["1"]))
+        self.assertFalse([p for p in self.mock.paths if "appreviews" in p], "the store endpoint is gone")
+
     def test_reviews_are_off_without_details(self):
         self.ok()
         self.assertEqual(self.mock.count("reviews:"), 0)
@@ -465,9 +475,11 @@ class FetchDetailsNames(unittest.TestCase):
 
 
 def review_payload(total, positive, desc="Very Positive"):
-    return {"success": 1, "query_summary": {"num_reviews": 0, "review_score": 8, "review_score_desc": desc,
-                                            "total_positive": positive, "total_negative": total - positive,
-                                            "total_reviews": total}, "reviews": []}
+    """IUserReviewsService/GetAppReviews answers: the summary sits inside a `response` wrapper, no `success`."""
+    return {"response": {"query_summary": {"num_reviews": 1, "review_score": 8, "review_score_desc": desc,
+                                           "total_positive": positive, "total_negative": total - positive,
+                                           "total_reviews": total}, "reviews": [],
+                         "cursor": "*", "day_range_used": 0, "total_matching": total}}
 
 
 class FailureStreakTests(unittest.TestCase):
@@ -489,7 +501,7 @@ class FailureStreakTests(unittest.TestCase):
 
 
 class FetchReviews(unittest.TestCase):
-    """fetch_reviews and review_record against canned appreviews JSON (no network)."""
+    """fetch_reviews and review_record against canned IUserReviewsService JSON (no network)."""
 
     def fetch(self, payload):
         with mock.patch.object(exporter, "http_json", return_value=payload) as m:
@@ -500,20 +512,37 @@ class FetchReviews(unittest.TestCase):
         r, m = self.fetch(review_payload(1234, 1100, "Very Positive"))
         self.assertEqual(r, {"total": 1234, "positive": 1100, "desc": "Very Positive"})
         url = m.call_args.args[0]
-        self.assertRegex(url, r"/appreviews/7\?")
-        for part in ("json=1", "num_per_page=0", "language=all", "purchase_type=all"):
-            self.assertIn(part, url)
+        parsed = urllib.parse.urlparse(url)
+        self.assertEqual(parsed.path, "/IUserReviewsService/GetAppReviews/v1/")
+        self.assertTrue(url.startswith(exporter.API_BASE), "the Web API host, not the store")
+        self.assertEqual(urllib.parse.parse_qs(parsed.query), {"appid": ["7"], "num_per_page": ["1"], "purchase_type": ["1"]},
+                         "all purchases, one review, and no key")
+        self.assertTrue(m.call_args.kwargs.get("keyless"), "a 401, 403 or 429 here is never a rejected key")
 
     def test_no_reviews(self):
         r, _ = self.fetch(review_payload(0, 0, "No user reviews"))
         self.assertEqual(r, {"total": 0, "positive": 0, "desc": "No user reviews"})
 
-    def test_missing_or_malformed_summary_is_zero_not_an_error(self):
-        for payload in ({}, {"success": 0}, {"query_summary": []}, [1, 2],
-                        {"query_summary": {"total_reviews": "many", "total_positive": -4, "review_score_desc": 5}}):
+    def test_an_empty_response_is_an_unknown_app_with_no_reviews(self):
+        """Steam answers an unknown app id with 200 and an empty response: a real answer, so it is cached."""
+        r, _ = self.fetch({"response": {}})
+        self.assertEqual(r, {"total": 0, "positive": 0, "desc": None})
+
+    def test_a_malformed_summary_is_zero_not_an_error(self):
+        for payload in ({"response": {"query_summary": []}}, {"response": {"query_summary": None}},
+                        {"response": {"query_summary": {"total_reviews": "many", "total_positive": -4,
+                                                        "review_score_desc": 5}}}):
             with self.subTest(payload):
                 r, _ = self.fetch(payload)
                 self.assertEqual(r, {"total": 0, "positive": 0, "desc": None})
+
+    def test_a_reply_without_a_response_object_is_trouble_and_not_cached(self):
+        """The old store shape, or anything else that is not the Web API's wrapper, must not become a cached zero."""
+        for payload in ({}, {"success": 1, "query_summary": {"total_reviews": 5}}, {"response": []},
+                        {"response": "x"}, [1, 2], "text"):
+            with self.subTest(payload):
+                r, _ = self.fetch(payload)
+                self.assertIsNone(r)
 
     def test_positive_never_exceeds_total(self):
         r, _ = self.fetch(review_payload(10, 50))
