@@ -206,6 +206,71 @@ class Filters(unittest.TestCase):
         self.assertEqual(self.problems, [])
 
 
+def left_minutes(g):
+    """Plain Python restatement of time left from the main story (no lanes are set on the served library)."""
+    h = (g.get("hltb") or {}).get("main") or (g.get("hltb") or {}).get("extra")
+    pt = g.get("playtime") or 0
+    return h * 60 - pt if h and pt < h * 60 else None
+
+
+@unittest.skipIf(sync_playwright is None and not REQUIRE, "playwright is not installed")
+class TimeLeft(unittest.TestCase):
+    setUpClass = classmethod(Filters.setUpClass.__func__)
+    tearDownClass = classmethod(Filters.tearDownClass.__func__)
+    setUp = Filters.setUp
+    open = Filters.open
+    count = staticmethod(Filters.count)
+
+    @staticmethod
+    def rows(page):
+        return page.eval_on_selector_all("#list .g-name a", "els => els.map(e => e.textContent)")
+
+    @staticmethod
+    def pressed(page):
+        return page.eval_on_selector_all('#fbody button[data-lmax][aria-pressed="true"]',
+                                         "els => els.map(e => e.textContent)")
+
+    def within(self, hours):
+        return sorted(g["name"] for g in GAMES if (left_minutes(g) or 1e12) <= hours * 60)
+
+    def test_the_hash_sets_the_filter(self):
+        want = self.within(5)
+        self.assertTrue(0 < len(want) < len(GAMES), "the fixture should split on 5 h left")
+        page = self.open("view=all&lmax=5")
+        self.assertEqual(self.pressed(page), ["5 h"])
+        self.assertEqual(sorted(self.rows(page)), want)
+        self.assertEqual(page.text_content("#fcount"), "1 on")
+        self.assertEqual(self.problems, [])
+
+    def test_a_value_that_is_not_a_preset_is_any(self):
+        page = self.open("view=all&lmax=7")
+        self.assertEqual(self.pressed(page), ["Any"])
+        self.assertEqual(self.count(page), len(GAMES))
+        self.assertEqual(self.problems, [])
+
+    def test_the_panel_control_sets_and_clears_the_filter(self):
+        page = self.open("view=all")
+        page.click("#fpanel > summary")
+        self.assertIn("hours or less", page.inner_text("#fbody"))
+        page.click('#fbody button[data-lmax="10"]')
+        self.assertIn("lmax=10", page.evaluate("location.hash"))
+        self.assertEqual(self.pressed(page), ["10 h"])
+        self.assertEqual(self.count(page), len(self.within(10)))
+        page.click('#fbody button[data-lmax=""]')
+        self.assertNotIn("lmax", page.evaluate("location.hash"))
+        self.assertEqual(self.pressed(page), ["Any"])
+        self.assertEqual(self.count(page), len(GAMES))
+        self.assertEqual(self.problems, [])
+
+    def test_least_time_left_sorts_known_games_first_then_the_rest_by_name(self):
+        page = self.open("view=all")
+        page.select_option("#sort", label="Least time left")
+        self.assertIn("sort=left", page.evaluate("location.hash"))
+        order = sorted(GAMES, key=lambda g: (left_minutes(g) is None, left_minutes(g) or 0, g["name"].casefold()))
+        self.assertEqual(self.rows(page), [g["name"] for g in order][:60])   # one page of rows
+        self.assertEqual(self.problems, [])
+
+
 def fresh_library(drop=()):
     """The fixture with lastPlayed moved to recent dates (days ago: 5, 19, 33, ... so the oldest are past a year), and
     the fields named in `drop` removed from every game."""

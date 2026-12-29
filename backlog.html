@@ -511,6 +511,7 @@ footer{font-size:12.5px;color:var(--muted);max-width:90ch}
         <select id="sort">
           <option value="score">Couch score</option>
           <option value="short">Shortest first</option>
+          <option value="left">Least time left</option>
           <option value="name">Name</option>
           <option value="recent">Recently played</option>
           <option value="most">Most played</option>
@@ -979,12 +980,15 @@ const LANE_F = ["none", "next", "someday", "skip", "done"];
 const PROGS = ["inprog", "deck", "unstarted", "deckonly", "mostdeck", "mostelse", "nodeck"];
 const SRCS = ["main", "extra", "complete"];
 const VIEWS = ["backlog", "next", "someday", "played", "closed", "all"];
-const SORTS = ["score", "short", "name", "recent", "most", "mc", "deckplay"];
+const SORTS = ["score", "short", "name", "recent", "most", "mc", "deckplay", "left"];
+// The "Time left" filter's presets, in hours.
+const LEFT_OPTS = [2, 5, 10, 20];
 const MC_OPTS = [60, 70, 75, 80, 85, 90];
 const DEFAULT_F = {
   q: "", view: "backlog", sort: "score",
   deck: [], gen: [], genUnk: false, gm: "any",
   dsrc: "main", dmin: null, dmax: null, dnone: false, durUnk: false,
+  lmax: null,
   pt: [], ptUnk: false,
   mc: null, mcmax: null, mcUnk: false,
   ymin: null, ymax: null, yrUnk: false,
@@ -1017,6 +1021,8 @@ function clean(raw) {
   r.dmax = numIn(o.dmax, 0, 1000);
   r.dnone = o.dnone === true;
   r.durUnk = o.durUnk === true;
+  const lmax = Number(o.lmax);
+  r.lmax = LEFT_OPTS.includes(lmax) ? lmax : null;
   r.pt = pickIn(o.pt, TIERS);
   r.ptUnk = o.ptUnk === true;
   const mc = Number(o.mc);
@@ -1105,7 +1111,7 @@ function activeCount() {
   const f = S.f;
   return [
     f.q.trim() !== "", f.deck.length > 0, f.gen.length > 0,
-    f.dnone || f.dmin !== null || f.dmax !== null, f.pt.length > 0,
+    f.dnone || f.dmin !== null || f.dmax !== null, f.lmax !== null, f.pt.length > 0,
     f.mc !== null || f.mcmax !== null, f.ymin !== null || f.ymax !== null, f.ctrl.length > 0,
     f.pub.length > 0, f.dev.length > 0, f.tag.length > 0, f.rv.length > 0, f.unk.length > 0,
     f.play.length > 0, f.lane.length > 0, f.notes !== "", f.prog.length > 0,
@@ -1496,6 +1502,10 @@ function passes(g) {
     else if (v === null) { if (!f.durUnk) return false; }
     else if ((f.dmin !== null && v < f.dmin) || (f.dmax !== null && v > f.dmax)) return false;
   }
+  if (f.lmax !== null) {  // unknown and past the usual length never match
+    const left = timeLeft(g, f.dsrc);
+    if (typeof left !== "number" || left > f.lmax * 60) return false;
+  }
   if (f.pt.length) {
     const tier = g.proton && g.proton.tier;
     if (!tier) { if (!f.ptUnk) return false; }
@@ -1591,7 +1601,10 @@ function filtered() {
   if (f.view === "next" && canEdit()) {
     return out.sort((a, b) => orderIndex(a) - orderIndex(b) || score(b) - score(a) || a.name.localeCompare(b.name));
   }
+  // "Least time left": past the usual length and unknown sort together, after every known time.
+  const leftKey = (g) => { const left = timeLeft(g, f.dsrc); return typeof left === "number" ? left : 1e12; };
   const cmp = {
+    left: (a, b) => leftKey(a) - leftKey(b),
     score: (a, b) => score(b) - score(a),
     short: (a, b) => (mainH(a) || 1e9) - (mainH(b) || 1e9),
     name: (a, b) => a.name.localeCompare(b.name),
@@ -1617,6 +1630,11 @@ function unkHtml(key) {
 // dimension's own values, since a game can't be both known and unknown.
 const UNK_FIELDS = { gen: ["gen", "genUnk"], pub: ["pub", "pubUnk"], dev: ["dev", "devUnk"], tag: ["tag", "tagUnk"], pt: ["pt", "ptUnk"],
                      mc: ["mc", "mcmax", "mcUnk"], yr: ["ymin", "ymax", "yrUnk"], ctrl: ["ctrl", "ctrlUnk"], rv: ["rv", "rvUnk"] };
+// One choice, unlike segHtml's lists: "Any" or a preset.
+function leftHtml() {
+  return `<p class="fhint">hours or less</p><div class="seg" role="group" aria-label="Time left">${[null, ...LEFT_OPTS].map((v) =>
+    `<button type="button" data-lmax="${v ?? ""}" aria-pressed="${S.f.lmax === v}">${v === null ? "Any" : `${v} h`}</button>`).join("")}</div>`;
+}
 function onlyUnkHtml(dim) {
   return `<label class="unk"><input type="checkbox" data-fu="${dim}" ${S.f.unk.includes(dim) ? "checked" : ""}> Only unknown</label>`;
 }
@@ -1667,6 +1685,7 @@ function renderPanel() {
     `<div class="frow"><label>Length from<select data-fs="dsrc">${[["main", "Main story"], ["extra", "Main + extras"], ["complete", "Completionist"]].map(([v, l]) => `<option value="${v}" ${f.dsrc === v ? "selected" : ""}>${l}</option>`).join("")}</select></label></div>
      <div class="frow"><label>Min hours<input type="number" min="0" step="0.1" data-fs="dmin" value="${f.dmin ?? ""}"></label><label>Max hours<input type="number" min="0" step="0.1" data-fs="dmax" value="${f.dmax ?? ""}"></label></div>
      <label class="unk"><input type="checkbox" data-fb="dnone" ${f.dnone ? "checked" : ""}> Only games with no HLTB data</label>`, "durUnk"));
+  parts.push(fgroup("Time left", leftHtml()));
   parts.push(fgroup("ProtonDB tier",
     segHtml("pt", TIERS.map((t) => [t, TIER_LABELS[t]])) +
     (hasProton ? "" : `<p class="fhint">ProtonDB needs a newer export. Re-export to enable this filter.</p>`), "ptUnk", "pt"));
@@ -2148,6 +2167,7 @@ document.addEventListener("click", (e) => {
   if (t.dataset.csv !== undefined) { copyPlain(csvFor(t.dataset.csv), t); return; }
   if (t.dataset.lane) { setLane(Number(t.dataset.appid), t.dataset.lane); return; }
   if (t.dataset.fa !== undefined) { toggleArr(t.dataset.fa, t.dataset.fv); return; }
+  if (t.dataset.lmax !== undefined) { S.f.lmax = t.dataset.lmax; S.f = clean(S.f); apply(); return; }
   if (t.classList.contains("cell") && t.dataset.deck !== undefined) {
     const d = Number(t.dataset.deck), l = t.dataset.len;
     const same = S.f.view === "backlog" && durKey(S.f) === l && S.f.deck.length === 1 && S.f.deck[0] === d;

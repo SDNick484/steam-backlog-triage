@@ -75,6 +75,7 @@ def page_code():
         extract_statement(PAGE, r"const SRCS = "),
         extract_statement(PAGE, r"const VIEWS = "),
         extract_statement(PAGE, r"const SORTS = "),
+        extract_statement(PAGE, r"const LEFT_OPTS = "),
         extract_statement(PAGE, r"const MC_OPTS = "),
         extract_statement(PAGE, r"const DECK_ORDER = "),
         extract_statement(PAGE, r"const DEFAULT_F = "),
@@ -97,6 +98,7 @@ def page_code():
         extract_function(PAGE, "timeLeft"),
         extract_function(PAGE, "passes"),
         extract_function(PAGE, "selected"),
+        extract_function(PAGE, "filtered"),
     ])
 
 
@@ -375,7 +377,11 @@ STATES = [
     {"view": "backlog", "prog": ["deck"], "play": ["tried"]}, {"view": "all", "prog": ["deck", "bogus", "deck"]},
     {"view": "all", "prog": ["mostdeck"]}, {"view": "all", "prog": ["mostelse", "deckonly"]}, {"view": "all", "prog": ["nodeck"]},
     {"view": "backlog", "deck": [3], "mc": 60, "play": ["never"], "ymin": 2000},
+    # time left: the sort is carried in the state (selected() ignores it), the filter follows "Length from"
+    {"view": "all", "sort": "left"}, {"view": "all", "lmax": 5}, {"view": "all", "lmax": 5, "dsrc": "extra"},
+    {"view": "all", "lmax": 20, "prog": ["inprog"], "sort": "left"}, {"view": "backlog", "lmax": 2},
     # values clean() must drop
+    {"view": "all", "lmax": 7},
     {"view": "all", "mc": 82, "mcmax": 100, "deck": ["7"], "rv": ["great"]},
     {"view": "bogus", "dsrc": "nope", "gm": "some", "dmin": -1, "dmax": 5000, "ymin": 1900, "notes": "maybe",
      "pt": ["gold", "gold", "diamond"], "lane": ["next", "weird"], "unk": ["gen", "len"]},
@@ -522,6 +528,70 @@ class TimeLeftTest(unittest.TestCase):
         want = [c[4] for c in TIME_LEFT_CASES]
         self.assertEqual(run["pure"], want)
         self.assertEqual(run["live"], want)
+
+
+# Named games for the time-left filter and sort: TIME_LEFT_CASES plus one that is nearly finished.
+def left_library():
+    rows = [raw(appid=i, name=f"Case {i:02d}", hltb=hltb, playtime=p)
+            for i, (hltb, p, _, _, _) in enumerate(TIME_LEFT_CASES, 1)]
+    return rows + [raw(appid=20, name="Nearly there", hltb={"main": 10}, playtime=480)]
+
+
+LEFT_TRIAGE = {i: c[2] for i, c in enumerate(TIME_LEFT_CASES, 1) if c[2]}
+LEFT_STATES = [
+    {"view": "all", "sort": "left"}, {"view": "all", "sort": "left", "dsrc": "extra"},
+    {"view": "all", "sort": "left", "dsrc": "complete"}, {"view": "all", "sort": "left", "lmax": 10},
+]
+
+
+class TimeLeftFilterAndSort(unittest.TestCase):
+    def setUp(self):
+        self.games = [q.normalize(r, i) for i, r in enumerate(left_library())]
+
+    def find(self, f, **kw):
+        return q.find(self.games, f, LEFT_TRIAGE, {}, weights=q.DEFAULT_WEIGHTS, **kw)
+
+    def test_clean_accepts_only_the_presets(self):
+        self.assertIsNone(q.clean({"lmax": 7}).left_max)        # not a preset
+        self.assertIsNone(q.clean({}).left_max)                 # an old state
+        self.assertEqual(q.clean({"lmax": 5}).left_max, 5)
+        self.assertEqual(q.clean({"lmax": "5"}).left_max, 5)    # from a URL
+        self.assertIn("left", q.SORTS)
+
+    def test_filter_keeps_only_known_time_within_the_limit(self):
+        got = names(self.find(q.clean({"view": "all", "lmax": 5}), relax=False))
+        self.assertEqual(got, {"Nearly there"})     # not the Done, past or no-length games
+        got = names(self.find(q.clean({"view": "all", "lmax": 10}), relax=False))
+        self.assertEqual(got, {"Case 01", "Case 02", "Case 07", "Case 10", "Case 11", "Case 12",
+                               "Nearly there"})  # 600 min is within 10 h
+
+    def test_sort_puts_past_and_unknown_together_last_by_name(self):
+        got = [g.name for g in self.find(q.clean({"view": "all"}), sort="left").games]
+        known = ["Nearly there", "Case 01", "Case 07", "Case 10", "Case 11", "Case 12", "Case 02", "Case 09"]
+        self.assertEqual(got, known + ["Case 03", "Case 04", "Case 05", "Case 06", "Case 08"])
+
+    def test_relaxed_like_the_other_filters(self):
+        f = q.Filters(left_max=5, hours_max=3)
+        active = f.active()
+        self.assertEqual(active.index("time_left") + 1, active.index("length"))
+        self.assertIsNone(f.without("time_left").left_max)
+        r = self.find(q.Filters(view="all", left_max=2, play_state=("never",)))
+        self.assertEqual((r.exact, r.relaxed), (False, ["time_left"]))
+
+    def test_sort_order_matches_the_page(self):
+        for label, rows, triage in (("time left", left_library(), LEFT_TRIAGE), ("fixture", RAW, TRIAGE)):
+            games = [q.normalize(r, i) for i, r in enumerate(rows)]
+            want = run_node(
+                "const S = {};\n" + page_code(),
+                "(() => { Object.assign(S, { f: null, games: INPUT.games.map(normalizeGame).map(annotateNames),"
+                " notes: new Set(), source: 'server', triage: new Map(INPUT.triage) });"
+                " return INPUT.states.map((st) => { S.f = clean(st); return filtered().map((g) => g.appid); }); })()",
+                games=rows, states=LEFT_STATES, triage=[[a, v] for a, v in triage.items()])
+            for state, ids in zip(LEFT_STATES, want):
+                with self.subTest(library=label, state=state):
+                    f = q.clean(state)
+                    got = q.find(games, f, triage, {}, sort="left", relax=False, weights=q.DEFAULT_WEIGHTS)
+                    self.assertEqual([g.appid for g in got.games], ids)
 
 
 class FilterVectors(unittest.TestCase):

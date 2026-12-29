@@ -47,7 +47,8 @@ LEN_PRESET: dict[str, tuple[float | None, float | None]] = {
     "short": (None, 4.9), "mid": (5, 14.9), "long": (15, 39.9), "epic": (40, None),
 }
 VIEWS = ("backlog", "next", "someday", "played", "closed", "all")
-SORTS = ("score", "short", "name", "recent", "most", "mc", "deckplay")
+SORTS = ("score", "short", "name", "recent", "most", "mc", "deckplay", "left")
+LEFT_OPTS = (2, 5, 10, 20)  # the "Time left" filter's presets, in hours
 SRCS = ("main", "extra", "complete")
 CTRLS = ("full", "partial", "none")
 PLAYS = ("never", "tried", "played")
@@ -570,6 +571,7 @@ class Filters:
     hours_max: float | None = None
     length_none: bool = False
     length_unknown: bool = False
+    left_max: float | None = None  # hours of time left or less
     protondb: tuple[str, ...] = ()
     protondb_unknown: bool = False
     protondb_min: str | None = None  # MCP-only; never set from a page state
@@ -620,6 +622,8 @@ class Filters:
             names.append("has_note")
         if self.unknown_only:
             names.append("unknown_only")
+        if self.left_max is not None:
+            names.append("time_left")
         if self.length_none or self.hours_min is not None or self.hours_max is not None:
             names.append("length")
         if self.deck:
@@ -646,6 +650,7 @@ class Filters:
             "genres": {"genres": (), "genres_unknown": False},
             "has_note": {"has_note": None},
             "unknown_only": {"unknown_only": ()},
+            "time_left": {"left_max": None},
             "length": {"hours_min": None, "hours_max": None, "length_none": False, "length_unknown": False},
             "deck": {"deck": ()},
             "play_state": {"play_state": ()},
@@ -679,6 +684,7 @@ def clean(raw: Mapping[str, Any]) -> Filters:
     o = raw or {}
     mc = _js_number(o.get("mc"))
     mcmax = _js_number(o.get("mcmax"))
+    lmax = _js_number(o.get("lmax"))
     gen = o.get("gen")
     q = o.get("q")
     return Filters(
@@ -694,6 +700,7 @@ def clean(raw: Mapping[str, Any]) -> Filters:
         hours_max=_num_in(o.get("dmax"), 0, 1000),
         length_none=o.get("dnone") is True,
         length_unknown=o.get("durUnk") is True,
+        left_max=lmax if lmax in LEFT_OPTS else None,
         protondb=tuple(_pick_in(o.get("pt"), TIERS)),
         protondb_unknown=o.get("ptUnk") is True,
         metacritic_min=mc if mc in MC_OPTS else None,
@@ -740,6 +747,10 @@ def passes(g: Game, f: Filters, triage: Mapping[int, str], notes: Mapping[int, s
             if not f.length_unknown:
                 return False
         elif (f.hours_min is not None and v < f.hours_min) or (f.hours_max is not None and v > f.hours_max):
+            return False
+    if f.left_max is not None:  # unknown and past the usual length never match
+        left = time_left(g, f.length_measure, triage)
+        if not isinstance(left, (int, float)) or left > f.left_max * 60:
             return False
     if f.protondb or f.protondb_min:
         tier = g.proton.tier if g.proton else None
@@ -837,13 +848,18 @@ def _name_sort(g: Game) -> tuple[str, str]:
     return (g.name.casefold(), g.name)
 
 
-def sort_games(games: list[Game], sort: str, triage: Mapping[int, str], *, weights: Weights) -> list[Game]:
+def sort_games(games: list[Game], sort: str, triage: Mapping[int, str], *, weights: Weights,
+               dsrc: str = "main") -> list[Game]:
     """The page's list sort; every comparison falls back to the name."""
     key: Callable[[Game], Any]
     if sort == "short":
         key = lambda g: (length_hours(g) or 1e9, _name_sort(g))  # noqa: E731
     elif sort == "name":
         key = _name_sort
+    elif sort == "left":  # past the usual length and unknown sort together, after every known time
+        def key(g: Game) -> tuple[float, tuple[str, str]]:
+            left = time_left(g, dsrc, triage)
+            return (left if isinstance(left, (int, float)) else math.inf, _name_sort(g))
     elif sort == "recent":
         key = lambda g: (-g.last_played, _name_sort(g))  # noqa: E731
     elif sort == "most":
@@ -871,7 +887,7 @@ def find(games: Sequence[Game], f: Filters, triage: Mapping[int, str], notes: Ma
     first until something matches, and say what was dropped. ``f.view`` is applied and never relaxed."""
     hits = selected(games, f, triage, notes)
     if hits or not relax:
-        return FindResult(sort_games(hits, sort, triage, weights=weights))
+        return FindResult(sort_games(hits, sort, triage, weights=weights, dsrc=f.length_measure))
     if f.query.strip():
         pool = selected(games, f.without("query"), triage, notes)
         close = suggest(f.query, [g.name for g in pool], limit=10)
@@ -887,7 +903,8 @@ def find(games: Sequence[Game], f: Filters, triage: Mapping[int, str], notes: Ma
         relaxed.append(name)
         hits = selected(games, current, triage, notes)
         if hits:
-            return FindResult(sort_games(hits, sort, triage, weights=weights), exact=False, relaxed=relaxed)
+            return FindResult(sort_games(hits, sort, triage, weights=weights, dsrc=f.length_measure),
+                              exact=False, relaxed=relaxed)
     return FindResult([], exact=False, relaxed=relaxed)
 
 
