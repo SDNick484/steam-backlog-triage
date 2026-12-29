@@ -37,7 +37,7 @@ Everything is standard-library Python, plus the optional [`howlongtobeatpy`](htt
 | `backlog_server.py` | Serves the dashboard and its small JSON API |
 | `backlog.html` | The dashboard page |
 | `backlog_query.py`, `access_jwt.py`, `ask.py` | Ask (AI search): the read-only backlog queries, Cloudflare Access token checks, and the question loop. Imported by the server at start-up, so keep them next to `backlog_server.py` |
-| `lane_log.jsonl`, `history.jsonl` | Not in the repo: the server writes them into the data directory (see [History](#history)) |
+| `lane_log.jsonl`, `history.jsonl`, `play_log.jsonl` | Not in the repo: the server writes them into the data directory (see [History](#history)) |
 | `SCORING.md` | How the couch score is computed (the spec other tools implement) |
 | `.gitattributes` | Marks `backlog_server.py` `export-subst`, so `git archive` fills in its build id |
 | `run-export.sh` | Wrapper for cron/systemd and the dashboard's **Refresh library** button; reads your keys from `STEAM_ENV_FILE` (default `~/.steam-env`) and takes the export lock |
@@ -212,12 +212,13 @@ Every response carries `X-Backlog-Server: 1` and `X-Backlog-Api: 2` (and the hea
 | GET | `/api/prefs` | The couch-score weights: `{"weights": {...}, "default": bool}` |
 | PUT | `/api/prefs` | Body required: `{"weights": {"deck": 1.5}}` (nothing else); absent keys reset to 1, `{"weights": {}}` resets all; If-Match honored |
 | GET | `/api/history` | `{"days": [...], "lanes": [...]}`: the day rows and the lane changes the server has recorded (see [History](#history)). Read-only |
+| GET | `/api/play-history` | `{"since": ..., "days": [...]}`: the playtime changes of the last 63 days, with everything older folded into one entry (see [History](#history)); `since` is `null` when there is no log. Read-only |
 | POST | `/api/export` | Start an export in the background: 202, or 409 if one is already running. The request needs `Content-Type: application/json` (415 otherwise) |
 | GET | `/api/export/status` | The running or last export: `state`, `phase`, `progress`, recent redacted log lines, and whether the library changed |
 | GET | `/api/run-status` | `run_status.json`: how the last export run ended (see [Stale or failed exports](#stale-or-failed-exports)), or `null` |
 | GET | `/healthz` | `{"status": "ok", "commit": ...}`; with `?deep=1`, 200 or 503 and JSON: `ok`, `build`, `commit`, `last_ok`, `age_seconds`, `consecutive_failures` |
 
-**ETags.** The library, triage, notes, order and history responses carry an `ETag`, and send `304 Not Modified` when you send a matching `If-None-Match`. A PUT to triage, notes or order may send `If-Match` with an ETag from an earlier GET; if the resource has changed since, the server answers `412` with the current ETag and writes nothing. Without `If-Match` a PUT works as it always did, which is how the page uses them. Each successful PUT also returns the value it replaced as `previous`.
+**ETags.** The library, triage, notes, order, history, and play history responses carry an `ETag`, and send `304 Not Modified` when you send a matching `If-None-Match`. A PUT to triage, notes or order may send `If-Match` with an ETag from an earlier GET; if the resource has changed since, the server answers `412` with the current ETag and writes nothing. Without `If-Match` a PUT works as it always did, which is how the page uses them. Each successful PUT also returns the value it replaced as `previous`.
 
 **Exports.** `POST /api/export` runs `run-export.sh` (or `--export-cmd PATH`) as a child process, one run at a time. The server never sees your keys; `run-export.sh` reads the env file itself: `STEAM_ENV_FILE` when set (the init script sets it to `/etc/steam-backlog-triage/steam.env`), else `~/.steam-env`, so the server's user needs one of the two. A run takes a lock on `<data>/.export.lock`, so a cron export counts as a running export too: the status shows it with `origin: "external"`, and a POST gets 409. Cron and the server must therefore use the same data directory. Log lines in the status are redacted (SteamID, key parameters, paths, IP addresses); the full output stays in `export-last.log` in the data directory (mode 600). A run over `--export-timeout` seconds (default 10800) is stopped with SIGINT, then SIGTERM, then SIGKILL, so the exporter can save its cache. A server with no export command answers 501.
 
@@ -225,20 +226,21 @@ The couch-score weights are saved in `prefs.json` in the data directory; the ser
 
 ## History
 
-The server keeps two small files in the data directory, next to `triage.json`, so the Statistics page can show whether the backlog is shrinking and what you finished. Nothing in them leaves the machine: they are only read by `GET /api/history` and the page. Ask and the MCP server do not see them.
+The server keeps three small files in the data directory, next to `triage.json`: two so the Statistics page can show whether the backlog is shrinking and what you finished, and `play_log.jsonl`, which lets the page estimate how long a game will take at your pace. Nothing in them leaves the machine: they are only read by `GET /api/history`, `GET /api/play-history`, and the page. Ask and the MCP server do not see them.
 
 | File | One line is | Written |
 |---|---|---|
 | `lane_log.jsonl` | a lane change: `{"ts": 1767225600, "appid": 620, "from": "next", "to": "done"}` (`ts` is UTC seconds, `""` means no lane) | when a triage write changes a game's lane, whoever sent it (the page or the MCP server). A write that changes nothing logs nothing |
 | `history.jsonl` | a day: `date` (the server's local date), `games`, `never`, `tried`, `played`, `backlog`, `laneCounts`, `backlogHours`, `backlogWithTime`, `playHours` | after a lane change and after a library appears or changes: an export started from the page, one cron ran (the server looks every 30 seconds, `--library-poll SECONDS`, `0` turns it off) or a file loaded on the page. A second write the same day replaces that day's row |
+| `play_log.jsonl` | a day a game's total playtime changed: `{"date": "2026-12-28", "play": {"620": 754}}`, minutes of total playtime per appid, holding only the games that changed. The first line is the baseline: every game with playtime | after a library appears or changes. A second write the same day merges into that day's line |
 
-The counts are computed with the same rules as the page: *backlog* is not played (under 2 h) and not in Skip or Done, and `backlogHours` adds up the main-story times of those games, with `backlogWithTime` saying how many had a time. Starting the server writes nothing, so a day on which you neither triage nor export has no row.
+The counts are computed with the same rules as the page: *backlog* is not played (under 2 h) and not in Skip or Done, and `backlogHours` adds up the main-story times of those games, with `backlogWithTime` saying how many had a time. Starting the server writes nothing, with one exception: the first start with a library and no `play_log.jsonl` writes a baseline of every game's playtime. A day on which you neither triage nor export has no row in `history.jsonl`.
 
-**Retention.** `history.jsonl` keeps a row per day for 2 years, then the last row of each month. `lane_log.jsonl` keeps the newest 50,000 lines. Both are rewritten whole (written to a temporary file, then renamed) when they are pruned, and a file that cannot be written is reported on stderr and never fails the triage write you just made.
+**Retention.** `history.jsonl` keeps a row per day for 2 years, then the last row of each month. `lane_log.jsonl` keeps the newest 50,000 lines. Both are rewritten whole (written to a temporary file, then renamed) when they are pruned. `play_log.jsonl` keeps 400 days, with older lines folded into one baseline line; it is rewritten whole through a temporary file and a rename on every write. A file that cannot be written is reported on stderr and never fails the triage write you just made.
 
 **Starts when you deploy.** There is no backfill: history begins the day this version first records something. Until 7 days are recorded the Trend section says "Collecting since <date>" and shows today's numbers instead of lines. The *Finished* list works from the first lane change; it lists games whose latest change was to Done and that are still Done. Day rows use the server's local midnight; the page shows lane changes in your browser's time zone. The library has no "date added" field, so *Added* is how much the library grew between recorded days.
 
-**Back up** (they are plain text, and not recoverable once lost): copy `lane_log.jsonl` and `history.jsonl` along with `triage.json`, `notes.json` and `order.json`, for example `cp -a /var/lib/steam-backlog-triage/*.json /var/lib/steam-backlog-triage/*.jsonl /path/to/backup/` (the Alpine installer's data directory; `~/exports` without it). To read the newest line of each: `tail -n 1 lane_log.jsonl history.jsonl`.
+**Back up** (they are plain text, and not recoverable once lost): copy `lane_log.jsonl`, `history.jsonl`, and `play_log.jsonl` along with `triage.json`, `notes.json` and `order.json`, for example `cp -a /var/lib/steam-backlog-triage/*.json /var/lib/steam-backlog-triage/*.jsonl /path/to/backup/` (the Alpine installer's data directory; `~/exports` without it). To read the newest line of each: `tail -n 1 lane_log.jsonl history.jsonl play_log.jsonl`.
 
 ## AI search (Ask)
 

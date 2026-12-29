@@ -17,6 +17,8 @@ Standard library only. Serves:
   PUT  /api/prefs       {"weights": {"deck": 1.5}}  (body required; absent keys reset to 1, {"weights": {}} resets all; max 4 KB)
   GET  /api/history     {"days": [...], "lanes": [...]}: one row of counts per day (history.jsonl) and every
                         lane change (lane_log.jsonl), oldest first; read-only, the server writes both files
+  GET  /api/play-history    {"since": date or null, "days": [{"date": ..., "play": {appid: minutes}}]}: the play
+                        log's last 63 days, older lines folded into one; read-only
   PUT  /api/order       {"order": [620, 1145360, ...]}  (a list of distinct app ids)
   POST /api/export      start a library export (run-export.sh) in the background
   GET  /api/export/status   the running or last export: state, phase, progress, recent log lines
@@ -37,8 +39,8 @@ and once at startup when it doesn't exist yet.
 Every response carries X-Backlog-Server: 1 and X-Backlog-Api: 2 (the API version), plus
 X-Content-Type-Options: nosniff, Referrer-Policy: same-origin and Content-Security-Policy: frame-ancestors
 'none'. PUT, POST and DELETE answer 403 to a request the browser marks as cross-site. GET
-/api/library, /api/triage, /api/notes, /api/order, /api/prefs and /api/history send an ETag and honor If-None-Match,
-answering 304 when it still matches. Their PUTs honor an optional If-Match (412 if the
+/api/library, /api/triage, /api/notes, /api/order, /api/prefs, /api/history and /api/play-history send an ETag and
+honor If-None-Match, answering 304 when it still matches. Their PUTs honor an optional If-Match (412 if the
 resource changed since that ETag) and return the previous value; with no If-Match they
 behave as they always did.
 
@@ -593,6 +595,10 @@ class App:
     def read_history(self) -> dict:
         return self.history.read()
 
+    def read_play_history(self) -> dict:
+        """The GET /api/play-history body, by the clock that dates the log. Call with self.lock held."""
+        return self.play_log.read(self.history.now().date().isoformat())
+
     def read_run_status(self) -> dict | None:
         """run_status.json as the exporter wrote it, checked for shape; None if absent or not that shape."""
         d = read_json(os.path.join(self.data_dir, "run_status.json"), None)
@@ -1082,6 +1088,8 @@ def make_handler(app: App):
                 return self.small_resource(app.read_prefs)
             if path == "/api/history":
                 return self.small_resource(app.read_history)
+            if path == "/api/play-history":
+                return self.small_resource(app.read_play_history)
             if path == "/api/export/status":
                 return self.export_status()
             if path == "/api/ask/status":

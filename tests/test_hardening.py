@@ -151,6 +151,7 @@ class SecurityHeaders(Base):
             "200 page": s.get("/"),
             "200 stats page": s.get("/stats"),
             "200 healthz": s.get("/healthz"),
+            "200 play history": s.get("/api/play-history"),
             "304": s.get("/api/library", {"If-None-Match": etag}),
             "400": s.put("/api/triage", {"appid": "x"}),
             "403": s.put("/api/triage", {"appid": 1, "lane": "next"}, {"Origin": "https://evil.example.com"}),
@@ -159,7 +160,7 @@ class SecurityHeaders(Base):
             "415": s.post("/api/export", b"{}", {"Content-Type": "text/plain"}),
             "501 stdlib error page": s.req("PATCH", "/api/triage"),
         }
-        want_status = {"304": 304, "403": 403, "404": 404, "412": 412, "415": 415, "400": 400}
+        want_status = {"200 play history": 200, "304": 304, "403": 403, "404": 404, "412": 412, "415": 415, "400": 400}
         for label, r in cases.items():
             with self.subTest(label):
                 if label in want_status:
