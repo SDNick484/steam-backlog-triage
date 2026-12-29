@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -23,7 +24,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from _support import DEFAULT_TAG_NAMES, MockSteam, fake_steamid, run_exporter  # noqa: E402
+from _support import DEFAULT_TAG_NAMES, EXPORTER, MockSteam, fake_steamid, run_exporter  # noqa: E402
 import steam_backlog_export as exporter  # noqa: E402
 
 GAME_KEYS = {"appid", "name", "playtime", "deckPlaytime", "lastPlayed", "deck", "hltb", "genres", "metacritic",
@@ -197,6 +198,145 @@ class Cache(ExporterCase):
         p, _ = self.ok()
         self.assertIn("unreadable; starting fresh", p.stderr)
         self.assertEqual(self.mock.count("deck:"), 4)
+
+
+class HowLongToBeatStep(ExporterCase):
+    """The HLTB step against a stand-in howlongtobeatpy. The real library returns None, without raising, when the
+    site refuses a search (429 or 403), and an empty list when nothing matched."""
+
+    FAKE = """
+import json, os
+from types import SimpleNamespace
+PLAN = json.load(open(os.environ["FAKE_HLTB_PLAN"]))
+class HowLongToBeat:
+    def search(self, name, similarity_case_sensitive=True):
+        with open(os.environ["FAKE_HLTB_PLAN"] + ".calls", "a") as f:
+            f.write(name + "\\n")
+        steps = PLAN.get(name, [])
+        step = steps.pop(0) if len(steps) > 1 else (steps[0] if steps else [])
+        if step == "raise":
+            raise RuntimeError("down")
+        if step is None:
+            return None
+        return [SimpleNamespace(similarity=1.0, main_story=h, main_extra=0, completionist=0, game_name=name) for h in step]
+"""
+    OLD = 1_600_000_000  # long expired, so the game is looked up again
+
+    def run_hltb(self, plan: dict, cached: dict | None = None):
+        fake = self.dir / "fakehltb"
+        fake.mkdir(exist_ok=True)
+        (fake / "howlongtobeatpy.py").write_text(self.FAKE)
+        (self.dir / "plan.json").write_text(json.dumps(plan))
+        calls = self.dir / "plan.json.calls"
+        calls.unlink(missing_ok=True)
+        if cached is not None:
+            self.write_cache("steam_backlog_cache.json", cached)
+        p, _ = self.ok(env={"PYTHONPATH": str(fake), "FAKE_HLTB_PLAN": str(self.dir / "plan.json")})
+        return p, calls.read_text().splitlines() if calls.exists() else []
+
+    def write_cache(self, name: str, hltb: dict, **kinds) -> Path:
+        path = self.dir / name
+        path.write_text(json.dumps({**kinds, "hltb": hltb}))
+        return path
+
+    def entry(self, hours, t=OLD) -> dict:
+        return {"t": t, "v": {"main": hours, "extra": None, "complete": None, "match": "x"} if hours else {}}
+
+    def cache(self) -> dict:
+        return json.loads((self.dir / "steam_backlog_cache.json").read_text())
+
+    def times(self) -> dict:
+        return {g["appid"]: g["hltb"] and g["hltb"]["main"] for g in self.library()["games"]}
+
+    def error_class(self):
+        return json.loads((self.dir / "run_status.json").read_text())["error_class"]
+
+    def test_a_refused_lookup_keeps_the_cached_time(self):
+        """A refusal is not "no match": the old time stays in the cache and the library, and is tried again next run."""
+        plan = {"Test Game Bravo": [None], "test game alpha": [[3]], "Test Game Charlie": [[4]], "Test Game Delta": [[5]]}
+        self.run_hltb(plan, {"2002": self.entry(12.5)})
+        self.assertEqual(self.times(), {2001: 3.0, 2002: 12.5, 2003: 4.0, 2004: 5.0})
+        self.assertEqual(self.cache()["hltb"]["2002"], self.entry(12.5))
+
+    def test_a_refused_lookup_without_a_cached_time_is_not_cached(self):
+        self.run_hltb({"Test Game Bravo": [None]})
+        self.assertNotIn("2002", self.cache()["hltb"])
+        self.assertIn("2001", self.cache()["hltb"], "a real 'no match' is still cached")
+
+    def test_a_refusal_is_waited_out_and_retried(self):
+        p, calls = self.run_hltb({"Test Game Bravo": [None, [7]]}, {"2002": self.entry(12.5)})
+        self.assertEqual(calls.count("Test Game Bravo"), 2)
+        self.assertEqual(self.times()[2002], 7.0)
+        self.assertIn("refused a lookup; waiting", p.stderr)
+        self.assertIsNone(self.error_class())
+
+    def test_a_refused_second_name_is_a_failure_too(self):
+        """The trimmed name is only tried when the full one found nothing good; a refusal there proves nothing."""
+        self.mock.games = [{"appid": 2009, "name": "Test Game Echo Deluxe Edition", "playtime_forever": 1}]
+        self.run_hltb({"Test Game Echo Deluxe Edition": [[]], "Test Game Echo": [None]}, {"2009": self.entry(9)})
+        self.assertEqual(self.times(), {2009: 9.0})
+
+    def test_lookups_stop_after_failures_in_a_row_even_late_in_the_run(self):
+        self.mock.games = [{"appid": 3000 + i, "name": f"Late Game {i:02d}", "playtime_forever": 0} for i in range(12)]
+        plan = {f"Late Game {i:02d}": [[2]] if i < 3 else [None] for i in range(12)}
+        p, calls = self.run_hltb(plan, {str(3000 + i): self.entry(20) for i in range(12)})
+        self.assertIn("HLTB keeps failing", p.stderr)
+        self.assertNotIn("Late Game 08", calls)
+        self.assertEqual(self.error_class(), "hltb")
+        self.assertEqual(self.times(), {3000 + i: 2.0 if i < 3 else 20.0 for i in range(12)})
+
+    def test_searches_stay_under_the_sites_limit(self):
+        """The site refuses after about 30 searches a minute, and one game can take two searches."""
+        self.assertLess(60 / exporter.HLTB_INTERVAL, 30)
+        self.assertGreater(exporter.HLTB_REFUSED_WAIT, 60)
+
+    # ---- --restore-hltb
+
+    def restore(self, source: str, stdin: str | None = None):
+        cmd = [sys.executable, str(EXPORTER), "--cache", "steam_backlog_cache.json", "--restore-hltb", source]
+        return subprocess.run(cmd, cwd=str(self.dir), input=stdin, capture_output=True, text=True, timeout=30)
+
+    def test_restore_puts_back_only_what_was_lost(self):
+        """Times found since stay; an empty answer gets the older time, or is dropped so the next run looks again."""
+        now = {"1": self.entry(5, 200), "2": self.entry(None, 200), "3": self.entry(None, 200)}
+        old = {"1": self.entry(4, 100), "2": self.entry(8, 100), "3": self.entry(None, 100), "4": self.entry(6, 100)}
+        self.write_cache("steam_backlog_cache.json", now, deck={"1": {"t": 200, "v": 3}})
+        src = self.write_cache("old.json", old, deck={"1": {"t": 100, "v": 1}})
+        for how, args in (("a file", (str(src),)), ("stdin", ("-", src.read_text()))):
+            with self.subTest(how=how):
+                self.write_cache("steam_backlog_cache.json", now, deck={"1": {"t": 200, "v": 3}})
+                p = self.restore(*args)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertIn("restored 2 times, cleared 1 empty", p.stderr)
+                c = self.cache()
+                self.assertEqual(c["hltb"], {"1": now["1"], "2": old["2"], "4": old["4"]})
+                self.assertEqual(c["deck"], {"1": {"t": 200, "v": 3}}, "the other kinds are untouched")
+        self.assertFalse((self.dir / "run_status.json").exists(), "a restore is not an export run")
+
+    def test_restore_refuses_unreadable_files_and_changes_nothing(self):
+        cur = self.write_cache("steam_backlog_cache.json", {"1": self.entry(None)})
+        before = cur.read_bytes()
+        for label, text in (("not json", "{"), ("a list", "[]"), ("no hltb", "{}"), ("bad hltb", '{"hltb": []}')):
+            with self.subTest(label):
+                (self.dir / "old.json").write_text(text)
+                self.assertNotEqual(self.restore("old.json").returncode, 0)
+                self.assertEqual(cur.read_bytes(), before)
+        good = self.write_cache("old.json", {"1": self.entry(8)})
+        cur.write_text("{not json")
+        self.assertNotEqual(self.restore(str(good)).returncode, 0)
+        self.assertEqual(cur.read_text(), "{not json")
+
+    def test_restore_refuses_while_an_export_is_running(self):
+        import fcntl
+        cur = self.write_cache("steam_backlog_cache.json", {"1": self.entry(None)})
+        self.write_cache("old.json", {"1": self.entry(8)})
+        before = cur.read_bytes()
+        with open(self.dir / ".export.lock", "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            p = self.restore("old.json")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("export is running", p.stderr)
+        self.assertEqual(cur.read_bytes(), before)
 
 
 class StoreRateLimiting(ExporterCase):
