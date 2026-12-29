@@ -1260,7 +1260,7 @@ function overallPace(rows) {
   const span = (dayMs(last.date) - dayMs(first.date)) / DAY_MS;
   if (span < PACE.overallMinDays) return null;
   const pace = (last.playHours - first.playHours) / (span / 7);
-  return pace > 0 ? pace : null;
+  return pace >= PACE.floorMin / 60 ? pace : null;
 }
 const fmtPaceH = (hours) => String(Math.round(hours * 2) / 2);   // to the nearest half hour, without ".0"
 function fmtSpan(weeks) {

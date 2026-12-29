@@ -127,6 +127,9 @@ assert.equal(overallPace([{ date: "2026-11-01", playHours: 120 }, { date: "2026-
 assert.equal(overallPace([{ date: "2026-08-01", playHours: 0 }, { date: "2026-11-01", playHours: 100 },
                           { date: "2026-11-29", playHours: 120 }]), 5);
 assert.equal(overallPace([]), null);
+// the 30 minute floor, as for a game: 0.475 h a week is under it, 0.5 is not
+assert.equal(overallPace([{ date: "2026-11-01", playHours: 100 }, { date: "2026-11-29", playHours: 101.9 }]), null);
+assert.equal(overallPace([{ date: "2026-11-01", playHours: 100 }, { date: "2026-11-29", playHours: 102 }]), 0.5);
 """)
 
     def test_the_normalizer_and_the_history_row_carry_the_figures(self):
