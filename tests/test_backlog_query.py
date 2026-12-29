@@ -503,6 +503,8 @@ TIME_LEFT_CASES = [
     ({"main": 10, "extra": 15}, 240, "", "extra", 660),
     ({"main": 10}, 240, "", "complete", None),   # no completionist time: unknown
     ({"main": 10}, 240, "", "bogus", 360),       # an unknown source is main
+    ({"main": 0, "extra": 15}, 240, "", "main", 660),  # a zero main time falls back too
+    ({"complete": 0}, 240, "", "complete", None),      # a zero length is unknown
 ]
 
 
@@ -567,8 +569,8 @@ class TimeLeftFilterAndSort(unittest.TestCase):
 
     def test_sort_puts_past_and_unknown_together_last_by_name(self):
         got = [g.name for g in self.find(q.clean({"view": "all"}), sort="left").games]
-        known = ["Nearly there", "Case 01", "Case 07", "Case 10", "Case 11", "Case 12", "Case 02", "Case 09"]
-        self.assertEqual(got, known + ["Case 03", "Case 04", "Case 05", "Case 06", "Case 08"])
+        known = ["Nearly there", "Case 01", "Case 07", "Case 10", "Case 11", "Case 12", "Case 02", "Case 09", "Case 13"]
+        self.assertEqual(got, known + ["Case 03", "Case 04", "Case 05", "Case 06", "Case 08", "Case 14"])
 
     def test_relaxed_like_the_other_filters(self):
         f = q.Filters(left_max=5, hours_max=3)
@@ -848,7 +850,7 @@ class ToolOutputs(unittest.TestCase):
         self.assertEqual((len(out["games"]), out["truncated"]), (10, False))
         self.assertEqual(set(out["games"][0]), {"appid", "name", "year", "deck", "play_state", "playtime_hours",
                                                  "length_hours", "metacritic", "protondb", "lane", "has_note", "score",
-                                             "time_left_hours", "past_usual_length"})
+                                                 "time_left_hours", "past_usual_length"})
 
     def test_zero_match_relaxes_metacritic_before_genres(self):
         def run(**kw):

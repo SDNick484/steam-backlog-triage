@@ -688,6 +688,15 @@ class AskTests(AskServerBase):
         self.assertIsNone(err)
         self.assertEqual([(g["appid"], g["time_left_hours"]) for g in out["games"]],
                          [(1001, 4.5), (1003, 10.0), (1002, 11.2)])
+        out, err = ask.run_tool(snap, "suggest_picks", {"time_left_max": 12, "count": 12})
+        self.assertIsNone(err)
+        self.assertTrue(out["picks"] and all(0 < g["time_left_hours"] <= 12 for g in out["picks"]))
+        args = {"dimension": "genre", "view": "all"}
+        every, err = ask.run_tool(snap, "get_stats", args)
+        self.assertIsNone(err)
+        out, err = ask.run_tool(snap, "get_stats", {**args, "time_left_max": 12})
+        self.assertIsNone(err)
+        self.assertTrue(0 < out["total"] < every["total"])
         past = bq.normalize({"appid": 9, "name": "Long Haul", "playtime": 900, "hltb": {"main": 10}}, 0)
         out, err = ask.run_tool(replace(snap, games=[past]), "get_game", {"game": "9"})
         self.assertIsNone(err)

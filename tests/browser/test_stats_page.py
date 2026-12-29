@@ -215,6 +215,16 @@ class StatsPage(StatsBrowser):
                          r"In progress\s+3 games\s+≈ 8 h left · 1 past the usual length")
         self.assertEqual(self.problems, [])
 
+    def test_in_progress_tile_separates_thousands(self):
+        lib = json.loads(json.dumps(LIB))
+        for g in lib["games"]:
+            g["lastPlayed"] = 0
+        lib["games"][0].update(playtime=66 * 60, lastPlayed=int(time.time()) - 3600, hltb={"main": 1300})
+        self.serve(lib)
+        page = self.open(hash_="view=all")
+        self.assertIn("≈ 1,234 h left", page.inner_text("#statTiles"))
+        self.assertEqual(self.problems, [])
+
     def test_no_in_progress_tile_when_nothing_is_in_progress(self):
         lib = json.loads(json.dumps(LIB))
         for g in lib["games"]:

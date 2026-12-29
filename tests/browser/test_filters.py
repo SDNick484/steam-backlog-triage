@@ -238,6 +238,8 @@ class TimeLeft(unittest.TestCase):
         self.assertTrue(0 < len(want) < len(GAMES), "the fixture should split on 5 h left")
         page = self.open("view=all&lmax=5")
         self.assertEqual(self.pressed(page), ["5 h"])
+        self.assertEqual(page.get_attribute('#fbody .seg:has(button[data-lmax])', "aria-label"),
+                         "Time left, hours or less")
         self.assertEqual(sorted(self.rows(page)), want)
         shown = page.eval_on_selector_all("#list .g-len > small", "els => els.map(e => e.textContent)")
         self.assertTrue(shown, "some listed games have been launched")
@@ -389,10 +391,15 @@ class ContinueShelf(unittest.TestCase):
         self.assertEqual(lines, ["≈ 33 h left · 12 h of ~45 h", "Past the usual length · 47 h of ~45 h",
                                  "≈ under 1 h left · 45 h of ~45 h"])
         self.assertNotIn("h left", page.inner_text("#cont .pick:nth-child(2)"))
-        page = self.open("", "dsrc=extra")   # the time left follows "Length from"; the second figure stays main story
-        self.assertEqual(page.text_content("#cont .cont-of"), "≈ 48 h left · 12 h of ~45 h")
+        page = self.open("", "dsrc=extra")   # both figures follow "Length from", so played + left = length
+        lines = page.eval_on_selector_all("#cont .cont-of", "els => els.map(e => e.textContent)")
+        self.assertEqual(lines, ["≈ 48 h left · 12 h of ~60 h", "≈ 13 h left · 47 h of ~60 h",
+                                 "≈ 15 h left · 45 h of ~60 h"])
         page = self.open("", "dsrc=complete")   # unknown from this source: today's line only
         self.assertEqual(page.text_content("#cont .cont-of"), "12 h of ~45 h")
+        page = self.open("", "view=all&dsrc=extra")   # the row follows it too: main story would read 33 h
+        row = page.locator("#list .row:not(.head)", has_text="Card 0").locator(".g-len > small")
+        self.assertEqual(row.text_content(), "≈ 48 h left")
         self.assertEqual(self.problems, [])
 
     def test_shelf_follows_the_filters_and_hides_when_empty(self):

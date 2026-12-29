@@ -313,7 +313,8 @@ TOOLS: list[tuple[str, Callable, str, dict]] = [
            "offset": {"type": "integer", "minimum": 0, "description": "Rows to skip."}})),
     ("get_game", bq.game_out,
      "Full details for one game by app id or name: HLTB times, genres, tags, publishers, reviews, lane, note, Up next "
-     "position and score breakdown. An unclear name returns candidates.",
+     "position, score breakdown, and time_left_hours (an estimate, HowLongToBeat length minus playtime, under "
+     "main story) with past_usual_length. An unclear name returns candidates.",
      _obj({"game": {"type": "string", "description": "App id or name."}}, ["game"])),
     ("suggest_picks", bq.picks_out,
      "What to play next: backlog games ranked by couch score after the filters, with the score explained.",
