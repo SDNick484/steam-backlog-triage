@@ -67,6 +67,9 @@ TTL_TAGS = 30
 TTL_TAGLIST = 30
 REVIEWS_INTERVAL = 3.0  # seconds between review requests: keyless calls to the Web API share a low, undocumented limit
 REVIEWS_MAX_FAILURES = 5  # failures in a row before the reviews step gives up for this run
+HLTB_INTERVAL = 2.2  # seconds between HLTB searches: the site refuses more than about 30 a minute (429, then 403)
+HLTB_REFUSED_WAIT = 65.0  # seconds to wait after a refused search: the limit resets within a minute
+HLTB_MAX_FAILURES = 5  # games in a row that fail before the HLTB step gives up for this run
 TAGS_MAX = 10  # user tags kept per game: Steam's own order, which is by vote weight
 TAGS_BATCH = 50  # app ids per GetItems call (the store answers 200 and refuses 400)
 TAGS_INTERVAL = 1.6  # seconds between tag requests, as for store details
@@ -149,7 +152,7 @@ def http_json(url: str, limiter: RateLimiter | None = None, retries: int = 4, ke
 
 class FailureStreak:
     """Counts failures in a row across threads. `record(ok)` returns True once, when `limit` failures in a row
-    is reached; after that `stopped` is True. A success resets the count. Used to stop a step when Steam has
+    is reached; after that `stopped` is True. A success resets the count. Used to stop a step when a site has
     started refusing it (rate limiting), instead of waiting out the retries for every remaining game."""
 
     def __init__(self, limit: int):
@@ -449,16 +452,36 @@ def hltb_query_names(name: str) -> list[str]:
     return names
 
 
-def fetch_hltb(hltb, name: str) -> dict | None:
-    """Return {'main','extra','complete','match'} in hours, or {} when nothing matched well."""
+def search_hltb(hltb, query: str, limiter: RateLimiter) -> list | None:
+    """One HLTB search: the matches (an empty list when there are none), or None when the site refused it twice.
+
+    The library returns None, without raising, for any answer but 200. That is a failed request, not "no match"."""
+    limiter.wait()
+    results = hltb.search(query, similarity_case_sensitive=False)
+    if results is None:
+        log(f"  HLTB refused a lookup; waiting {HLTB_REFUSED_WAIT:.0f}s")
+        time.sleep(HLTB_REFUSED_WAIT)
+        limiter.wait()
+        results = hltb.search(query, similarity_case_sensitive=False)
+    return results
+
+
+def fetch_hltb(hltb, name: str, limiter: RateLimiter) -> dict | None:
+    """Return {'main','extra','complete','match'} in hours, {} when nothing matched well, or None when a request
+    failed. The caller must not cache None: it would replace a time we already have."""
     best = None
     for query in hltb_query_names(name):
+        if not query:  # the library also returns None for an empty name
+            continue
         try:
-            results = hltb.search(query, similarity_case_sensitive=False)
+            results = search_hltb(hltb, query, limiter)
         except Exception as e:  # the library scrapes an unofficial API; be forgiving
             log(f"  HLTB error for {name!r}: {e}")
             return None
-        for r in results or []:
+        if results is None:
+            log(f"  HLTB refused {name!r} again; keeping what is cached")
+            return None
+        for r in results:
             if best is None or r.similarity > best.similarity:
                 best = r
         if best is not None and best.similarity >= 0.85:
@@ -519,6 +542,55 @@ class Cache:
             json.dump(self.data, f, separators=(",", ":"))
         os.replace(tmp, self.path)
         self._dirty = 0
+
+
+def read_hltb_cache(source: str) -> dict:
+    """The parsed cache file at `source` ("-" for stdin). Exits when it is not a cache with an hltb section."""
+    try:
+        if source == "-":
+            data = json.load(sys.stdin)
+        else:
+            with open(source, encoding="utf-8") as f:
+                data = json.load(f)
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"Can't read the cache {source}: {e}")
+    if not isinstance(data, dict) or not isinstance(data.get("hltb"), dict):
+        raise SystemExit(f"{source} is not an export cache with HowLongToBeat times.")
+    return data
+
+
+def restore_hltb(cache_path: str, source: str) -> None:
+    """Put back HLTB times that an older version replaced with an empty answer when the site refused a lookup.
+
+    A time in the current cache is kept. An empty answer gets the older cache's time, or is removed when that has
+    none either, so the next export looks the game up again. Nothing but the hltb section changes."""
+    import fcntl  # not on Windows, where nothing else here needs it
+    lock_path = os.path.join(os.path.dirname(os.path.abspath(cache_path)), ".export.lock")  # run-export.sh's lock
+    with open(lock_path, "a", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise SystemExit("An export is running; try again when it has finished.")
+        current, older = read_hltb_cache(cache_path), read_hltb_cache(source)
+        now, old = current["hltb"], older["hltb"]
+
+        def has_time(entry) -> bool:
+            return isinstance(entry, dict) and bool(entry.get("v"))
+
+        restored = cleared = 0
+        for appid in set(now) | set(old):
+            if has_time(now.get(appid)):
+                continue
+            if has_time(old.get(appid)):
+                now[appid] = old[appid]
+                restored += 1
+            elif now.pop(appid, None) is not None:
+                cleared += 1
+        tmp = cache_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(current, f, separators=(",", ":"))
+        os.replace(tmp, cache_path)
+    log(f"HowLongToBeat: restored {restored} times, cleared {cleared} empty answers. Run an export to update the library.")
 
 
 # --------------------------------------------------------------------------- Run status
@@ -616,12 +688,18 @@ def main() -> None:
     ap.add_argument("--out", default="steam_backlog.json", help="Output file (default: %(default)s)")
     ap.add_argument("--cache", default="steam_backlog_cache.json", help="Cache file (default: %(default)s)")
     ap.add_argument("--skip-hltb", action="store_true", help="Don't look up HowLongToBeat times")
+    ap.add_argument("--restore-hltb", metavar="FILE",
+                    help="Instead of exporting, put back HowLongToBeat times that are empty in --cache from an older "
+                         "copy of that cache (- reads it from stdin)")
     ap.add_argument("--details", action="store_true",
                     help="Also fetch genres, Metacritic, release year, controller support "
                          "(store API allows ~200 lookups per 5 min, so the first run is slow)")
     ap.add_argument("--refresh", action="store_true", help="Ignore the cache and fetch everything again")
     ap.add_argument("--limit", type=int, default=0, help="Only process the first N games (for a quick test)")
     args = ap.parse_args()
+    if args.restore_hltb:
+        restore_hltb(args.cache, args.restore_hltb)
+        return
     track = RunTracker(args.out)
     try:
         run(args, track)
@@ -732,7 +810,7 @@ def run(args: argparse.Namespace, track: RunTracker) -> None:
         todo = [a for a in appids if cache.get("proton", a, TTL_PROTON) is None]
         run_parallel("ProtonDB", todo, do_proton, workers=2)
 
-        # HowLongToBeat: one at a time with a pause, to be a polite guest.
+        # HowLongToBeat: one at a time, under the site's limit (HLTB_INTERVAL), to be a polite guest.
         if not args.skip_hltb:
             try:
                 from howlongtobeatpy import HowLongToBeat  # type: ignore
@@ -746,20 +824,25 @@ def run(args: argparse.Namespace, track: RunTracker) -> None:
                     log("HowLongToBeat: everything cached.")
                 else:
                     log(f"HowLongToBeat: looking up {len(todo)} games...")
-                failures = 0
+                    log(f"  (at least {len(todo) * HLTB_INTERVAL / 60:.0f} minutes for HowLongToBeat)")
+                limiter = RateLimiter(HLTB_INTERVAL)
+                streak = FailureStreak(HLTB_MAX_FAILURES)
+                failed = 0
                 for i, appid in enumerate(todo, 1):
-                    res = fetch_hltb(hltb, names[appid])
+                    res = fetch_hltb(hltb, names[appid], limiter)
                     if res is None:
-                        failures += 1
-                        if failures >= 10 and failures == i:
-                            log("  HLTB keeps failing (their site may have changed); skipping the rest.")
-                            track.degrade("hltb")
-                            break
+                        failed += 1
                     else:
                         cache.put("hltb", appid, res)
+                    if streak.record(res is not None):
+                        log(f"  HLTB keeps failing ({HLTB_MAX_FAILURES} games in a row; their site may have changed, or "
+                            "is refusing us); skipping the rest until the next run.")
+                        track.degrade("hltb")
+                        break
                     if i % 25 == 0 or i == len(todo):
                         log(f"  {i}/{len(todo)}")
-                    time.sleep(0.6)
+                if failed:
+                    log(f"HowLongToBeat: {failed} lookups failed; they are tried again on the next run.")
     except KeyboardInterrupt:
         log("\nInterrupted; writing what's done so far.")
         track.interrupted = True
