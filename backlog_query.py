@@ -1352,7 +1352,7 @@ _INCLUDE_FLAG = {"genres": "genres_unknown", "length": "length_unknown", "proton
 
 def tool_filters(*, query: str | None = None, genres: Any = None, genre_match: str = "any",
                  length: str | None = None, length_measure: str = "main", hours_min: float | None = None,
-                 hours_max: float | None = None, deck: Any = None, protondb: Any = None,
+                 hours_max: float | None = None, time_left_max: float | None = None, deck: Any = None, protondb: Any = None,
                  protondb_min: str | None = None, metacritic_min: Any = None, metacritic_max: Any = None,
                  year_from: Any = None, year_to: Any = None, controller: Any = None, publishers: Any = None,
                  developers: Any = None, tags: Any = None, reviews: Any = None, play_state: Any = None, lane: Any = None,
@@ -1377,6 +1377,8 @@ def tool_filters(*, query: str | None = None, genres: Any = None, genre_match: s
         elif lo is None and hi is None:  # an explicit range overrides the preset
             lo, hi = LEN_PRESET[length]
     kw["hours_min"], kw["hours_max"] = lo, hi
+    if time_left_max is not None:  # any number of hours, not just the page's LEFT_OPTS presets
+        kw["left_max"] = _number("time_left_max", time_left_max, 0, 1000)
     if deck is not None:
         kw["deck"] = tuple(DECK_BY_NAME[x] for x in _enum_list("deck", deck, tuple(DECK_BY_NAME)))
     if protondb is not None:
@@ -1432,11 +1434,15 @@ def _terms(g: Game, lane: str, weights: Weights) -> list[dict[str, Any]]:
     return [{"term": t.term, "label": t.label, "points": t.points} for t in score_breakdown(g, lane, weights=weights)]
 
 
-def _row(g: Game, snap: Snapshot) -> dict[str, Any]:
+def _row(g: Game, snap: Snapshot, dsrc: str = "main") -> dict[str, Any]:
     lane = lane_of(g, snap.triage)
+    left = time_left(g, dsrc, snap.triage)
     return {
         "appid": g.appid, "name": g.name, "year": _int(g.year), "deck": DECK_NAME[g.deck],
         "play_state": play_state(g), "playtime_hours": _hours(g.playtime), "length_hours": length_hours(g),
+        # an estimate; a few minutes left reads 0.1, never 0
+        "time_left_hours": max(_hours(left), 0.1) if isinstance(left, (int, float)) else None,
+        "past_usual_length": left == PAST,
         "metacritic": _int(g.metacritic) if g.metacritic else None,
         "protondb": g.proton.tier if g.proton else None,
         "lane": lane if lane in LANES else None, "has_note": g.appid in snap.notes, "score": score(g, lane, weights=snap.weights),
@@ -1508,7 +1514,7 @@ def find_out(snap: Snapshot, filters: Filters, *, view: str = "all", sort: str =
     res = find(snap.games, replace(filters, view=view), snap.triage, snap.notes, sort=sort, weights=snap.weights)
     page = res.games[offset:offset + limit]
     return {
-        "matches": len(res.games), "offset": offset, "games": [_row(g, snap) for g in page],
+        "matches": len(res.games), "offset": offset, "games": [_row(g, snap, filters.length_measure) for g in page],
         "truncated": offset + len(page) < len(res.games), "exact": res.exact, "relaxed": res.relaxed,
         "fuzzy_query": res.fuzzy_query,
         "detail": f"{len(res.games)} matches; showing {len(page)} from {offset + 1}."
@@ -1533,7 +1539,7 @@ def picks_out(snap: Snapshot, filters: Filters, *, count: int = 6, exclude_next:
     out = []
     for i, g in enumerate(pool[:count], 1):
         lane = lane_of(g, snap.triage)
-        out.append({**_row(g, snap), "rank": i, "score_breakdown": _terms(g, lane, snap.weights),
+        out.append({**_row(g, snap, filters.length_measure), "rank": i, "score_breakdown": _terms(g, lane, snap.weights),
                     "score_explained": explain(score_breakdown(g, lane, weights=snap.weights)), "note": snap.notes.get(g.appid)})
     return {
         "picks": out, "considered": len(pool), "exact": res.exact, "relaxed": res.relaxed,

@@ -594,6 +594,35 @@ class TimeLeftFilterAndSort(unittest.TestCase):
                     self.assertEqual([g.appid for g in got.games], ids)
 
 
+class TimeLeftToolOutputs(unittest.TestCase):
+    def snap(self, *rows, **kw):
+        return q.Snapshot([q.normalize(r, i) for i, r in enumerate(rows)], **kw)
+
+    def test_a_sliver_of_time_left_never_reads_as_zero(self):
+        snap = self.snap(raw(appid=1, hltb={"main": 10}, playtime=599))  # one minute left
+        row = q.find_out(snap, q.tool_filters(time_left_max=1))["games"][0]
+        self.assertEqual((row["time_left_hours"], row["past_usual_length"]), (0.1, False))
+
+    def test_unknown_and_closed_games_are_neither_left_nor_past(self):
+        snap = self.snap(raw(appid=1), raw(appid=2, hltb={"main": 10}, playtime=900), triage={2: "done"})
+        for row in q.find_out(snap, q.tool_filters(), sort="name")["games"]:
+            self.assertEqual((row["time_left_hours"], row["past_usual_length"]), (None, False), row["appid"])
+
+    def test_lists_use_the_calls_length_measure_and_detail_uses_main(self):
+        snap = self.snap(raw(appid=1, hltb={"main": 10, "extra": 15}, playtime=30))
+        f = q.tool_filters(length_measure="extra")
+        self.assertEqual(q.find_out(snap, f)["games"][0]["time_left_hours"], 14.5)
+        self.assertEqual(q.picks_out(snap, f)["picks"][0]["time_left_hours"], 14.5)
+        self.assertEqual(q.game_out(snap, game="1")["game"]["time_left_hours"], 9.5)
+
+    def test_time_left_max_is_any_number_of_hours(self):
+        self.assertEqual(q.tool_filters(time_left_max=7.5).left_max, 7.5)
+        self.assertIsNone(q.tool_filters().left_max)
+        for v in (-1, 1001, "x", True, float("nan")):
+            with self.subTest(v=v), self.assertRaises(q.QueryError):
+                q.tool_filters(time_left_max=v)
+
+
 class FilterVectors(unittest.TestCase):
     def test_states_cover_enough(self):
         self.assertGreaterEqual(len(STATES), 30)
@@ -818,7 +847,8 @@ class ToolOutputs(unittest.TestCase):
         out = q.find_out(SNAP, q.tool_filters(), limit=25, offset=30)
         self.assertEqual((len(out["games"]), out["truncated"]), (10, False))
         self.assertEqual(set(out["games"][0]), {"appid", "name", "year", "deck", "play_state", "playtime_hours",
-                                                 "length_hours", "metacritic", "protondb", "lane", "has_note", "score"})
+                                                 "length_hours", "metacritic", "protondb", "lane", "has_note", "score",
+                                             "time_left_hours", "past_usual_length"})
 
     def test_zero_match_relaxes_metacritic_before_genres(self):
         def run(**kw):

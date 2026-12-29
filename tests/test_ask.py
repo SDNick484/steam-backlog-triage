@@ -24,6 +24,7 @@ import threading
 import time
 import unittest
 import urllib.error
+from dataclasses import replace
 from datetime import datetime, timedelta
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -671,6 +672,30 @@ class AskTests(AskServerBase):
         self.assertTrue({r["label"] for r in out["rows"]} <= set(bq.STAT_LABELS["where"].values()))
         _, err = ask.run_tool(snap, "find_games", {"progress": ["bogus"]})
         self.assertIn("progress must be", err)
+
+    def test_time_left_reaches_the_tools(self):
+        props = dict((n, s) for n, _, _, s in ask.TOOLS)
+        for tool in ("find_games", "suggest_picks", "get_stats"):
+            self.assertEqual(props[tool]["properties"]["time_left_max"]["type"], "number", tool)
+        self.assertIn("left", props["find_games"]["properties"]["sort"]["enum"])
+        self.assertIn("time_left_max=N, sort='left'", ask.SYSTEM)
+        snap = self.app.ask_snapshot()
+        out, err = ask.run_tool(snap, "find_games", {"view": "all", "time_left_max": 5, "sort": "left"})
+        self.assertIsNone(err)
+        self.assertTrue(out["games"] and all(0 < g["time_left_hours"] <= 5 for g in out["games"]))
+        self.assertEqual([g["time_left_hours"] for g in out["games"]], sorted(g["time_left_hours"] for g in out["games"]))
+        out, err = ask.run_tool(snap, "find_games", {"view": "all", "time_left_max": 12, "sort": "left"})
+        self.assertIsNone(err)
+        self.assertEqual([(g["appid"], g["time_left_hours"]) for g in out["games"]],
+                         [(1001, 4.5), (1003, 10.0), (1002, 11.2)])
+        past = bq.normalize({"appid": 9, "name": "Long Haul", "playtime": 900, "hltb": {"main": 10}}, 0)
+        out, err = ask.run_tool(replace(snap, games=[past]), "get_game", {"game": "9"})
+        self.assertIsNone(err)
+        self.assertEqual((out["game"]["time_left_hours"], out["game"]["past_usual_length"]), (None, True))
+        for v in (-1, 1001, "x"):
+            out, err = ask.run_tool(snap, "find_games", {"time_left_max": v})
+            self.assertIsNone(out, v)
+            self.assertIn("time_left_max must be a number from 0 to 1000", err, v)
 
     def test_tools_use_saved_weights(self):
         from tests.test_weights import MIXED

@@ -257,6 +257,11 @@ FILTER_PROPS = {
                        "description": "Which HLTB time the length uses: main (default), extra or complete."},
     "hours_min": {"type": "number", "minimum": 0, "maximum": 1000, "description": "Minimum HLTB hours."},
     "hours_max": {"type": "number", "minimum": 0, "maximum": 1000, "description": "Maximum HLTB hours."},
+    "time_left_max": {"type": "number", "minimum": 0, "maximum": 1000,
+                      "description": "At most this many hours of estimated play left: the HowLongToBeat length "
+                                     "(by length_measure) minus playtime, so a never-launched game counts its whole "
+                                     "length. Games past their usual length, with no length, or in skip or done "
+                                     "never match."},
     "deck": _enum_list(bq.DECK_BY_NAME, "Steam Deck ratings to keep."),
     "protondb": _enum_list(bq.TIERS, "ProtonDB tiers to keep."),
     "protondb_min": {"type": "string", "enum": list(bq.TIER_RANK), "description": "Lowest ProtonDB tier to keep."},
@@ -296,10 +301,14 @@ TOOLS: list[tuple[str, Callable, str, dict]] = [
      "export is.", _obj()),
     ("find_games", bq.find_out,
      "Search the library with filters. Returns matching games (with appid), how many matched, and whether "
-     "filters had to be dropped to find any (exact=false, relaxed lists them).",
+     "filters had to be dropped to find any (exact=false, relaxed lists them). time_left_hours is an estimate "
+     "(HowLongToBeat length minus playtime, by length_measure); it is null when past_usual_length is true, the "
+     "length is unknown, or the game is in skip or done.",
      _obj({**FILTER_PROPS, "view": _VIEW,
            "sort": {"type": "string", "enum": list(bq.SORTS),
-                    "description": "score (couch score, default), short, name, recent, most (played), mc, deckplay (Deck playtime)."},
+                    "description": "score (couch score, default), short, name, recent, most (played), mc, deckplay "
+                                   "(Deck playtime), left (least estimated time left first; past the usual length "
+                                   "and unknown last)."},
            "limit": {"type": "integer", "minimum": 1, "maximum": 25, "description": "Rows (1-25, default 10)."},
            "offset": {"type": "integer", "minimum": 0, "description": "Rows to skip."}})),
     ("get_game", bq.game_out,
@@ -340,6 +349,9 @@ controller support, plus their own triage. Answer from the tools only.
 - "What was I playing" or "what's on the Deck": find_games with progress=["inprog"] (started, not skipped or finished,
   with a known HLTB length, and played in the last year; sort recent) or progress=["deck"]; get_stats dimension where_played splits playtime by Deck share.
   In progress is separate from the backlog, and a game with no HLTB length is never in progress.
+- "What can I finish in N hours" or "what is nearly done": find_games with time_left_max=N, sort='left', and
+  progress=['inprog'] when they mean games already started.
+  time_left_hours in any result is an estimate: say "about".
 - "What should I play": suggest_picks with the person's constraints. It ranks by the couch score, which favors
   unplayed, Deck Verified, shorter, better-reviewed games; Up next games get a large bonus, so they usually come first; the breakdown has the actual points.
   Explain picks from score_breakdown.
