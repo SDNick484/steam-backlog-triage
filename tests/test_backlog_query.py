@@ -701,6 +701,7 @@ class YearBounds(unittest.TestCase):
 
 class StatsParity(unittest.TestCase):
     def test_stats_for_matches_page(self):
+        now = max(g.last_played for g in GAMES) + 86400
         for dsrc in ("main", "extra", "complete"):
             with self.subTest(dsrc=dsrc):
                 want = run_node(
@@ -709,12 +710,17 @@ class StatsParity(unittest.TestCase):
                                extract_statement(PAGE, r"const TIERS = "),
                                extract_statement(PAGE, r"const DECK_ORDER = "),
                                extract_function(PAGE, "mainLen"), extract_function(PAGE, "normalize"),
+                               extract_statement(PAGE, r"const mainH = "), extract_statement(PAGE, r"const SRCS = "),
+                               extract_statement(PAGE, r"const PROG_RULE = "),
+                               extract_statement(PAGE, r"const inProgressAt = "),
+                               extract_function(PAGE, "leftLen"), extract_function(PAGE, "timeLeftFor"),
                                core_block()]),
                     "(() => { const t = new Map(INPUT.triage);"
                     " return statsFor(INPUT.games.map(normalizeGame).map(annotateNames),"
-                    " { dsrc: INPUT.dsrc, laneOf: (g) => t.get(g.appid) || '' }); })()",
-                    games=RAW, dsrc=dsrc, triage=[[a, v] for a, v in TRIAGE.items()])
-                got = q.stats_for(GAMES, dsrc=dsrc, lane_of=lambda g: TRIAGE.get(g.appid, ""))
+                    " { dsrc: INPUT.dsrc, now: INPUT.now, laneOf: (g) => t.get(g.appid) || '' }); })()",
+                    games=RAW, dsrc=dsrc, now=now, triage=[[a, v] for a, v in TRIAGE.items()])
+                got = q.stats_for(GAMES, dsrc=dsrc, now=now, lane_of=lambda g: TRIAGE.get(g.appid, ""))
+                self.assertGreater(got["tiles"]["inprog"]["games"], 0, "the pinned clock should find games in progress")
                 self.assertEqual(json.loads(json.dumps(got)), want)
 
     def test_name_key_unicode(self):

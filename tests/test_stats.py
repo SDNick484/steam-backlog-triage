@@ -14,6 +14,7 @@ import subprocess
 import unittest
 from pathlib import Path
 
+import backlog_query as q
 from tests.test_score_vectors import extract_function, extract_statement
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -37,6 +38,12 @@ def page_code():
         extract_statement(PAGE, r"const DECK_ORDER = "),
         extract_function(PAGE, "mainLen"),
         extract_function(PAGE, "normalize"),
+        extract_statement(PAGE, r"const mainH = "),
+        extract_statement(PAGE, r"const SRCS = "),
+        extract_statement(PAGE, r"const PROG_RULE = "),
+        extract_statement(PAGE, r"const inProgressAt = "),
+        extract_function(PAGE, "leftLen"),
+        extract_function(PAGE, "timeLeftFor"),
         core_block(),
     ])
 
@@ -336,6 +343,37 @@ class StatsFor(unittest.TestCase):
         self.assertEqual(st["tiles"]["games"], 0)
         self.assertIsNone(st["tiles"]["mcMedian"])
         self.assertEqual(st["dims"]["gen"]["rows"], [])
+
+
+class InProgressTile(unittest.TestCase):
+    """tiles.inprog, on both sides of the mirror with the same pinned clock."""
+
+    NOW = 1_800_000_000
+    DONE = 4
+
+    def both(self, rows, dsrc="main"):
+        js = (f"statsFor(DATA.map(normalizeGame).map(annotateNames), {{dsrc: '{dsrc}', now: {self.NOW},"
+              f" laneOf: (g) => g.appid === {self.DONE} ? 'done' : ''}})")
+        want = node(js, rows)
+        got = q.stats_for([q.normalize(r, i) for i, r in enumerate(rows)], dsrc=dsrc, now=self.NOW,
+                          lane_of=lambda g: "done" if g.appid == self.DONE else "")
+        self.assertEqual(json.loads(json.dumps(got)), want)
+        return want["tiles"]["inprog"]
+
+    def games(self):
+        def game(appid, playtime, hltb=None):
+            return {"appid": appid, "name": f"G{appid}", "playtime": playtime, "lastPlayed": self.NOW - 86400,
+                    "hltb": hltb or {"main": 10}}
+        return [game(1, 240), game(2, 480), game(3, 700), game(self.DONE, 60)]
+
+    def test_games_minutes_left_and_past(self):
+        self.assertEqual(self.both(self.games()), {"games": 3, "minutes": 480, "past": 1})
+
+    def test_an_unknown_length_from_the_chosen_source_counts_the_game_only(self):
+        self.assertEqual(self.both(self.games(), "complete"), {"games": 3, "minutes": 0, "past": 0})
+
+    def test_nothing_in_progress_is_all_zero(self):
+        self.assertEqual(self.both([]), {"games": 0, "minutes": 0, "past": 0})
 
 
 class RowHelpers(unittest.TestCase):

@@ -239,7 +239,27 @@ class TimeLeft(unittest.TestCase):
         page = self.open("view=all&lmax=5")
         self.assertEqual(self.pressed(page), ["5 h"])
         self.assertEqual(sorted(self.rows(page)), want)
+        shown = page.eval_on_selector_all("#list .g-len > small", "els => els.map(e => e.textContent)")
+        self.assertTrue(shown, "some listed games have been launched")
+        for text in shown:
+            m = re.fullmatch(r"≈ (under 1|\d+(\.\d)?) h left", text)
+            self.assertIsNotNone(m, text)
+            self.assertLessEqual(1 if m[1] == "under 1" else float(m[1]), 5, text)
         self.assertEqual(page.text_content("#fcount"), "1 on")
+        self.assertEqual(self.problems, [])
+
+    def test_only_launched_rows_with_a_known_time_left_show_it(self):
+        page = self.open("view=all&sort=name")
+        rows = page.eval_on_selector_all(
+            "#list .row:not(.head)", "els => els.map(e => [e.querySelector('.g-name a').textContent, e.textContent])")
+        by_name = {g["name"]: g for g in GAMES}
+        seen = set()
+        for name, text in rows:
+            g = by_name[name]
+            shown = bool(g.get("playtime")) and left_minutes(g) is not None
+            seen.add(shown)
+            self.assertEqual("h left" in text, shown, name)
+        self.assertEqual(seen, {True, False})
         self.assertEqual(self.problems, [])
 
     def test_a_value_that_is_not_a_preset_is_any(self):
@@ -352,6 +372,27 @@ class ContinueShelf(unittest.TestCase):
         card = page.inner_text("#cont .pick")
         self.assertRegex(card, r" of ~\d+(\.\d)? h")
         self.assertRegex(card, r"\d+% on Deck")
+        self.assertEqual(self.problems, [])
+
+    def test_cards_say_how_much_is_left(self):
+        import time
+        lib = fresh_library()
+        now = int(time.time())
+        for g in lib["games"]:
+            g["lastPlayed"] = 0
+        for i, (g, playtime) in enumerate(zip(lib["games"], (12 * 60, 47 * 60, 45 * 60 - 5))):
+            g.update(name=f"Card {i}", playtime=playtime, lastPlayed=now - (i + 1) * 3600,
+                     hltb={"main": 45, "extra": 60, "complete": None})
+        self.serve(lib)
+        page = self.open()
+        lines = page.eval_on_selector_all("#cont .cont-of", "els => els.map(e => e.textContent)")
+        self.assertEqual(lines, ["≈ 33 h left · 12 h of ~45 h", "Past the usual length · 47 h of ~45 h",
+                                 "≈ under 1 h left · 45 h of ~45 h"])
+        self.assertNotIn("h left", page.inner_text("#cont .pick:nth-child(2)"))
+        page = self.open("", "dsrc=extra")   # the time left follows "Length from"; the second figure stays main story
+        self.assertEqual(page.text_content("#cont .cont-of"), "≈ 48 h left · 12 h of ~45 h")
+        page = self.open("", "dsrc=complete")   # unknown from this source: today's line only
+        self.assertEqual(page.text_content("#cont .cont-of"), "12 h of ~45 h")
         self.assertEqual(self.problems, [])
 
     def test_shelf_follows_the_filters_and_hides_when_empty(self):

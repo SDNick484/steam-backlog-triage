@@ -161,7 +161,7 @@ table.heat{border-collapse:separate;border-spacing:3px;width:100%;min-width:440p
 .lenbar .track{height:6px;border-radius:3px;background:var(--surface-2);overflow:hidden;display:flex;gap:2px}
 .lenbar .track span{height:100%;background:var(--accent)}
 .lenbar .track span.x{background:color-mix(in oklab,var(--accent) 45%,var(--surface-2))}
-.lenbar small{font-size:12px;color:var(--muted)}
+.lenbar small,.g-len>small{font-size:12px;color:var(--muted)}
 #contSec{display:flex;flex-direction:column;gap:14px}
 #contSec[hidden]{display:none}
 .cont-of{font-size:13.5px;color:var(--ink-2)}
@@ -844,7 +844,8 @@ function median(xs) {
   const a = xs.slice().sort((x, y) => x - y), m = a.length >> 1;
   return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
 }
-// statsFor(games, { dsrc, laneOf, pubLabels, devLabels, tagLabels }) -> plain object. Pure: it never touches the page.
+// statsFor(games, { dsrc, laneOf, pubLabels, devLabels, tagLabels, now }) -> plain object. Pure: it never touches the page
+// or the clock (now is unix seconds; without it nothing is in progress).
 //   tiles: totals for the set. dims.<name> = { rows, unknown, known, total }:
 //   rows are { key, label, n, minutes, never, tried, played } (n games; a game with several genres, publishers or
 //   developers is counted once under each); unknown is the same shape or null; known counts games with a value.
@@ -868,7 +869,8 @@ function statsFor(games, opts) {
   };
   const unk = (d, key, label, g, st) => { const dim = dims[d]; if (!dim.unknown) dim.unknown = row(key, label); bump(dim.unknown, g, st); };
   const tiles = { games: games.length, minutes: 0, deckMinutes: 0, deckGames: 0, never: 0, tried: 0, played: 0,
-                  backlogGames: 0, backlogWithTime: 0, backlogHours: 0, mcMedian: null, mcCount: 0, rvMedian: null, rvCount: 0 };
+                  backlogGames: 0, backlogWithTime: 0, backlogHours: 0, mcMedian: null, mcCount: 0, rvMedian: null, rvCount: 0,
+                  inprog: { games: 0, minutes: 0, past: 0 } };
   const mcs = [], rvs = [];
   for (const g of games) {
     const st = playState(g), ln = laneOf(g) || "";
@@ -877,6 +879,12 @@ function statsFor(games, opts) {
       tiles.backlogGames++;
       const h = mainLen(g, dsrc);
       if (h !== null) { tiles.backlogWithTime++; tiles.backlogHours += h; }
+    }
+    if (inProgressAt(g, ln, o.now)) {
+      tiles.inprog.games++;
+      const left = timeLeftFor(g, dsrc, ln);
+      if (left === "past") tiles.inprog.past++;
+      else if (left !== null) tiles.inprog.minutes += left;
     }
     if (g.metacritic) mcs.push(g.metacritic);
     if (g.reviews && g.reviews.total > 0 && g.reviews.pct !== null) rvs.push(g.reviews.pct);
@@ -1241,6 +1249,11 @@ function fmtMin(m) {
   return `${h < 10 ? h.toFixed(1) : Math.round(h)} h`;
 }
 function fmtH(h) { return h < 10 ? (Math.round(h * 2) / 2).toString().replace(/\.0$/, "") : Math.round(h).toString(); }
+// A time left (minutes > 0) in fmtH's hours; what it would round to 0 reads "under 1 h".
+function fmtLeft(minutes) {
+  const h = fmtH(minutes / 60);
+  return h === "0" ? "under 1 h" : `${h} h`;
+}
 function ago(ts) {
   if (!ts) return "";
   const d = (Date.now() / 1000 - ts) / 86400;
@@ -1553,10 +1566,12 @@ function passes(g) {
 const CONT_MAX = 6;
 function contCard(g) {
   const share = g.playtime > 0 ? Math.min(100, Math.max(0, Math.round((g.deckPlaytime / g.playtime) * 100))) : 0;
+  const left = timeLeft(g, S.f.dsrc);
+  const lead = typeof left === "number" ? `≈ ${fmtLeft(left)} left · ` : left === "past" ? "Past the usual length · " : "";
   return `<article class="pick cont">
     <div class="pick-top"><span class="rank">${esc(ago(g.lastPlayed))}</span>${deckBadge(g.deck)}</div>
     <h3><a href="https://store.steampowered.com/app/${g.appid}/" target="_blank" rel="noopener" style="color:inherit;text-decoration:none">${esc(g.name)}</a></h3>
-    <p class="cont-of num">${esc(fmtMin(g.playtime))} of ~${esc(fmtH(mainH(g)))} h</p>
+    <p class="cont-of num">${esc(lead)}${esc(fmtMin(g.playtime))} of ~${esc(fmtH(mainH(g)))} h</p>
     <div class="cont-share"><div class="cont-bar" role="img" aria-label="${share}% of playtime on Deck"><span style="width:${share}%"></span></div><small class="num">${share}% on Deck</small></div>
     <div class="spacer"></div>
     ${laneButtons(g, false)}
@@ -1745,12 +1760,14 @@ function gameRowHtml(g, opts) {
   const o = opts || {};
   const meta = [g.genres.slice(0, 3).join(", "), g.year, g.metacritic ? `MC ${g.metacritic}` : ""].filter(Boolean).join(" · ");
   const la = ago(g.lastPlayed);
+  const left = g.playtime > 0 ? timeLeft(g, S.f.dsrc) : null;
+  const leftLine = typeof left === "number" ? `<small class="num">≈ ${esc(fmtLeft(left))} left</small>` : "";
   const draggable = o.draggable ? ` draggable="true" data-drag="${g.appid}"` : "";
   return `<div class="row"${draggable}>
       <div class="g-name"><a href="https://store.steampowered.com/app/${g.appid}/" target="_blank" rel="noopener">${esc(g.name)}</a>${meta ? `<span class="g-meta">${esc(meta)}</span>` : ""}</div>
       <div class="g-play num">${fmtMin(g.playtime)}${g.deckPlaytime ? `<small>${fmtMin(g.deckPlaytime)} on Deck</small>` : ""}${la && g.playtime ? `<small>${la}</small>` : ""}</div>
       <div class="g-deck">${deckBadge(g.deck)}${protonChip(g)}</div>
-      <div class="g-len">${lenBar(g)}</div>
+      <div class="g-len">${lenBar(g)}${leftLine}</div>
       <div class="g-lanes">${laneButtons(g, false)}${editorHtml(g, o.ask)}</div>
     </div>`;
 }
@@ -2013,7 +2030,7 @@ function renderStats() {
   $("listH").textContent = "Statistics";
   const rows = selected();
   const t0 = performance.now();
-  S.stats = statsFor(rows, { dsrc: S.f.dsrc, laneOf: lane, pubLabels: S.pubLabels, devLabels: S.devLabels, tagLabels: S.tagLabels });
+  S.stats = statsFor(rows, { dsrc: S.f.dsrc, laneOf: lane, pubLabels: S.pubLabels, devLabels: S.devLabels, tagLabels: S.tagLabels, now: Date.now() / 1000 });
   S.lastStatsMs = performance.now() - t0;
   window.__statsMs = S.lastStatsMs;
   const t = S.stats.tiles, n = rows.length, nf = (x) => x.toLocaleString();
@@ -2030,6 +2047,9 @@ function renderStats() {
     return;
   }
   const lenName = { main: "main story", extra: "main + extras", complete: "completionist" }[S.f.dsrc];
+  const ip = t.inprog;
+  const ipDetail = [ip.minutes ? `≈ ${fmtLeft(ip.minutes)} left` : "", ip.past ? `${nf(ip.past)} past the usual length` : ""]
+    .filter(Boolean).join(" · ");
   $("statTiles").innerHTML = [
     tileHtml("Games in this view", nf(n), n !== S.games.length ? `of ${nf(S.games.length)} in the library` : ""),
     tileHtml("Time played", fmtHours(t.minutes / 60), `${fmtHours(t.deckMinutes / 60)} on the Deck`),
@@ -2040,6 +2060,7 @@ function renderStats() {
     tileHtml("Played 2 h or more", nf(t.played), pct(t.played) + " of the games"),
     tileHtml("Backlog length", t.backlogWithTime ? fmtHours(t.backlogHours) : "No data",
       `${lenName}; ${nf(t.backlogWithTime)} of ${nf(t.backlogGames)} backlog games have a time`),
+    ip.games ? tileHtml("In progress", `${nf(ip.games)} ${ip.games === 1 ? "game" : "games"}`, ipDetail) : "",
     tileHtml("Median Metacritic", t.mcMedian === null ? "None" : String(Math.round(t.mcMedian * 10) / 10), `${nf(t.mcCount)} games have a score`),
     tileHtml("Median Steam review", t.rvMedian === null ? "None" : Math.round(t.rvMedian) + "%", `${nf(t.rvCount)} games with reviews`),
   ].join("");

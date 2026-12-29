@@ -1076,10 +1076,11 @@ def name_groups(games: Iterable[Game], field_: str) -> dict[str, dict[str, Any]]
 
 def stats_for(games: Sequence[Game], *, dsrc: str = "main", lane_of: Callable[[Game], str] | None = None,
               pub_labels: Mapping[str, str] | None = None, dev_labels: Mapping[str, str] | None = None,
-              tag_labels: Mapping[str, str] | None = None) -> dict:
+              tag_labels: Mapping[str, str] | None = None, now: float | None = None) -> dict:
     """The page's statsFor(): ``{"tiles": {...}, "dims": {gen, pub, dev, tag, deck, pt, ctrl, len, lane, where, mc, rv, year}}``
     with the same camelCase keys; json.dumps of it equals JSON.stringify of the page's result."""
     dsrc = dsrc if dsrc in SRCS else "main"
+    now = clock() if now is None else now
     lane_fn = lane_of if callable(lane_of) else (lambda _g: "")
     if pub_labels is None:
         pub_labels = {k: e["label"] for k, e in name_groups(games, "pub").items()}
@@ -1110,6 +1111,8 @@ def stats_for(games: Sequence[Game], *, dsrc: str = "main", lane_of: Callable[[G
     tiles: dict[str, Any] = {"games": len(games), "minutes": 0, "deckMinutes": 0, "deckGames": 0, "never": 0, "tried": 0,
                              "played": 0, "backlogGames": 0, "backlogWithTime": 0, "backlogHours": 0,
                              "mcMedian": None, "mcCount": 0, "rvMedian": None, "rvCount": 0}
+    inprog: dict[str, Any] = {"games": 0, "minutes": 0, "past": 0}
+    tiles["inprog"] = inprog
     mcs: list[float] = []
     rvs: list[float] = []
     for g in games:
@@ -1125,6 +1128,13 @@ def stats_for(games: Sequence[Game], *, dsrc: str = "main", lane_of: Callable[[G
             if h is not None:
                 tiles["backlogWithTime"] += 1
                 tiles["backlogHours"] += h
+        if _in_progress_at(g, ln, now):
+            inprog["games"] += 1
+            left = _time_left_for(g, dsrc, ln)
+            if left == PAST:
+                inprog["past"] += 1
+            elif left is not None:
+                inprog["minutes"] += left
         if g.metacritic:
             mcs.append(g.metacritic)
         if g.reviews and g.reviews.total > 0 and g.reviews.pct is not None:
@@ -1207,6 +1217,7 @@ def stats_for(games: Sequence[Game], *, dsrc: str = "main", lane_of: Callable[[G
             unk("year", "", "Unknown", g, st)
 
     tiles["backlogHours"] = _round_half_up(tiles["backlogHours"] * 10) / 10
+    inprog["minutes"] = _int_if_whole(inprog["minutes"])
     tiles["mcMedian"], tiles["mcCount"] = _median(mcs), len(mcs)
     tiles["rvMedian"], tiles["rvCount"] = _median(rvs), len(rvs)
 
