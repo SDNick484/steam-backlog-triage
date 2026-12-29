@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from _support import DEFAULT_TAG_NAMES, EXPORTER, MockSteam, fake_steamid, run_exporter  # noqa: E402
 import steam_backlog_export as exporter  # noqa: E402
 
-GAME_KEYS = {"appid", "name", "playtime", "deckPlaytime", "lastPlayed", "deck", "hltb", "genres", "metacritic",
+GAME_KEYS = {"appid", "name", "playtime", "deckPlaytime", "playtime2w", "lastPlayed", "deck", "hltb", "genres", "metacritic",
              "year", "controller", "publishers", "developers", "reviews", "tags", "proton"}
 FAKE_KEY = "FAKEKEY0123456789"
 
@@ -85,7 +85,7 @@ class OutputShape(ExporterCase):
             with self.subTest(g["name"]):
                 self.assertEqual(set(g), GAME_KEYS)
                 self.assertIsInstance(g["appid"], int)
-                for k in ("playtime", "deckPlaytime", "lastPlayed", "deck"):
+                for k in ("playtime", "deckPlaytime", "playtime2w", "lastPlayed", "deck"):
                     self.assertIsInstance(g[k], int, k)
                 self.assertIn(g["deck"], (0, 1, 2, 3))
                 self.assertIsInstance(g["genres"], list)
@@ -105,6 +105,15 @@ class OutputShape(ExporterCase):
         by = {g["appid"]: g for g in self.library()["games"]}
         self.assertEqual((by[2003]["playtime"], by[2003]["deckPlaytime"], by[2003]["lastPlayed"]), (600, 120, 1710000000))
         self.assertEqual((by[2001]["playtime"], by[2001]["deckPlaytime"], by[2001]["lastPlayed"]), (0, 0, 0))
+
+    def test_two_week_playtime_is_exported_and_defaulted(self):
+        """playtime_2weeks -> playtime2w (minutes); Steam omits the key for a game not played lately, so 0.
+        The field is additive: the schema version does not move."""
+        self.ok()
+        lib = self.library()
+        by = {g["appid"]: g for g in lib["games"]}
+        self.assertEqual((by[2003]["playtime2w"], by[2001]["playtime2w"]), (95, 0))
+        self.assertEqual((lib["schema"], exporter.SCHEMA_VERSION), (2, 2))
 
     def test_logs_go_to_stderr_and_stdout_stays_empty(self):
         """The server merges both streams, but the script's contract is: progress on stderr."""
