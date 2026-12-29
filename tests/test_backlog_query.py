@@ -91,6 +91,9 @@ def page_code():
         extract_statement(PAGE, r"const PROG_RULE = "),
         extract_statement(PAGE, r"const inProgress = "),
         extract_statement(PAGE, r"const progMatch = "),
+        extract_function(PAGE, "leftLen"),
+        extract_function(PAGE, "timeLeftFor"),
+        extract_function(PAGE, "timeLeft"),
         extract_function(PAGE, "passes"),
         extract_function(PAGE, "selected"),
     ])
@@ -461,6 +464,48 @@ class InProgress(unittest.TestCase):
         self.assertTrue(q.in_progress(d, PROG_TRIAGE))
         self.assertEqual(q.play_state(d), "played")
         self.assertFalse(q.in_backlog(d, PROG_TRIAGE))
+
+
+# ---------------------------------------------------------------- time left (length minus playtime)
+# (hltb, playtime minutes, lane, src) -> expected
+TIME_LEFT_CASES = [
+    ({"main": 10}, 240, "", "main", 360),
+    ({"main": 10}, 0, "", "main", 600),          # never launched: the whole length
+    ({"main": 10}, 600, "", "main", "past"),     # exactly the length is past, not 0
+    ({"main": 10}, 900, "", "main", "past"),
+    ({"main": 10}, 240, "done", "main", None),
+    ({"main": 10}, 240, "skip", "main", None),
+    ({"main": 10}, 240, "next", "main", 360),
+    (None, 240, "", "main", None),
+    ({"extra": 15}, 240, "", "main", 660),       # main falls back to extras, as mainH does
+    ({"main": 10, "extra": 15}, 240, "", "extra", 660),
+    ({"main": 10}, 240, "", "complete", None),   # no completionist time: unknown
+    ({"main": 10}, 240, "", "bogus", 360),       # an unknown source is main
+]
+
+
+class TimeLeftTest(unittest.TestCase):
+    def setUp(self):
+        self.raw = [raw(appid=i, hltb=h, playtime=p) for i, (h, p, _, _, _) in enumerate(TIME_LEFT_CASES, 1)]
+        self.games = [q.normalize(r, i) for i, r in enumerate(self.raw)]
+        self.triage = {i: c[2] for i, c in enumerate(TIME_LEFT_CASES, 1) if c[2]}
+
+    def test_rule(self):
+        for g, case in zip(self.games, TIME_LEFT_CASES):
+            with self.subTest(case=case):
+                self.assertEqual(q.time_left(g, case[3], self.triage), case[4])
+
+    def test_page_parity(self):
+        run = run_node(
+            "const S = {};\n" + page_code(),
+            "(() => { Object.assign(S, { source: 'server', triage: new Map(INPUT.triage) });"
+            " const games = INPUT.games.map(normalizeGame);"
+            " return { pure: games.map((g, i) => timeLeftFor(g, INPUT.cases[i][3], INPUT.cases[i][2])),"
+            " live: games.map((g, i) => timeLeft(g, INPUT.cases[i][3])) }; })()",
+            games=self.raw, cases=TIME_LEFT_CASES, triage=[[a, v] for a, v in self.triage.items()])
+        want = [c[4] for c in TIME_LEFT_CASES]
+        self.assertEqual(run["pure"], want)
+        self.assertEqual(run["live"], want)
 
 
 class FilterVectors(unittest.TestCase):

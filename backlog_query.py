@@ -364,6 +364,24 @@ def in_progress(g: Game, triage: Mapping[int, str]) -> bool:
     )
 
 
+# Time left (the page's leftLen / timeLeftFor / timeLeft) is an estimate: the game's length minus playtime.
+PAST = "past"
+
+
+def _time_left_for(g: Game, src: str, ln: str) -> float | str | None:
+    """Minutes left (> 0); PAST at or over the length; None when closed or the length is unknown."""
+    if ln in ("skip", "done"):
+        return None
+    h = _main_len(g, src) if src in SRCS and src != "main" else length_hours(g)
+    if not h:
+        return None
+    return h * 60 - g.playtime if g.playtime < h * 60 else PAST
+
+
+def time_left(g: Game, src: str, triage: Mapping[int, str]) -> float | str | None:
+    return _time_left_for(g, src, lane_of(g, triage))
+
+
 def where_key(g: Game) -> str:
     """Where a game's playtime happened (the page's whereKey). Half or more on the Deck is "mostdeck"; all, "deckonly"."""
     if g.playtime == 0:

@@ -1466,6 +1466,17 @@ function pickCard(g, i, why) {
 
 // Does a game pass the filter panel? (Show and search are applied in filtered().)
 function mainLen(g, src) { return g.hltb && g.hltb[src] != null ? g.hltb[src] : null; }
+// Time left is an estimate: the game's length minus playtime. The length is the "Length from" one; main falls back to
+// extras, as mainH does, and so does an unknown source.
+function leftLen(g, src) { return SRCS.includes(src) && src !== "main" ? mainLen(g, src) : mainH(g); }
+// Minutes left (> 0); "past" at or over the length; null when closed (Skip or Done) or the length is unknown.
+function timeLeftFor(g, src, ln) {
+  if (ln === "skip" || ln === "done") return null;
+  const h = leftLen(g, src);
+  if (!h) return null;
+  return g.playtime < h * 60 ? h * 60 - g.playtime : "past";
+}
+function timeLeft(g, src) { return timeLeftFor(g, src, lane(g)); }
 function passes(g) {
   const f = S.f;
   if (f.deck.length && !f.deck.includes(g.deck)) return false;
