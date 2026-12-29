@@ -1190,11 +1190,13 @@ function currentTriage() { return S.source === "db" || S.source === "server" ? S
 function lane(g) { return currentTriage().get(g.appid) || ""; }
 const isClosed = (g) => ["skip", "done"].includes(lane(g));
 const inBacklog = (g) => playState(g) !== "played" && !isClosed(g);
-// "In progress" is separate from the backlog view: launched, not closed, a known length, under 80% of it played, and
-// played within the last year. A game with no HLTB time is never in progress (unknown, not zero). Not part of the score.
-const PROG_RULE = { doneFrac: 0.8, recentDays: 365 };
-const inProgress = (g) => g.playtime > 0 && !isClosed(g) && !!mainH(g) && g.playtime < PROG_RULE.doneFrac * mainH(g) * 60 &&
-  g.lastPlayed > 0 && Date.now() / 1000 - g.lastPlayed <= PROG_RULE.recentDays * 86400;
+// "In progress" is separate from the backlog view: launched, not closed, a known length, and played within the last
+// year. Playtime is not compared with the length: a game stays in until it gets Done or Skip. A game with no HLTB time
+// is never in progress (unknown, not zero). Not part of the score.
+const PROG_RULE = { recentDays: 365 };
+const inProgressAt = (g, ln, now) => g.playtime > 0 && ln !== "skip" && ln !== "done" && !!mainH(g) &&
+  g.lastPlayed > 0 && now - g.lastPlayed <= PROG_RULE.recentDays * 86400;
+const inProgress = (g) => inProgressAt(g, lane(g), Date.now() / 1000);
 const progMatch = (g, k) => (k === "inprog" ? inProgress(g) : k === "deck" ? g.deckPlaytime > 0 : whereKey(g) === k);
 
 // The one place the page reads a weight: the draft while tuning, else the saved weights, else all 1.

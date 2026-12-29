@@ -89,6 +89,7 @@ def page_code():
         extract_statement(PAGE, r"const isClosed = "),
         extract_statement(PAGE, r"const inBacklog = "),
         extract_statement(PAGE, r"const PROG_RULE = "),
+        extract_statement(PAGE, r"const inProgressAt = "),
         extract_statement(PAGE, r"const inProgress = "),
         extract_statement(PAGE, r"const progMatch = "),
         extract_function(PAGE, "leftLen"),
@@ -395,8 +396,9 @@ def progress_library():
             r["lastPlayed"] = NOW - (i * 17 + 3) * DAY
     h = lambda m, e=None: {"main": m, "extra": e, "complete": None}  # noqa: E731
     edge = [
-        raw(appid=1, name="At 80 percent", playtime=480, lastPlayed=NOW - DAY, hltb=h(10)),        # not under 80%: out
+        raw(appid=1, name="At 80 percent", playtime=480, lastPlayed=NOW - DAY, hltb=h(10)),        # in: playtime is no cap
         raw(appid=2, name="Just under 80", playtime=479, lastPlayed=NOW - DAY, hltb=h(10)),        # in
+        raw(appid=12, name="Far past", playtime=18000, lastPlayed=NOW - DAY, hltb=h(10)),          # in until given a lane
         raw(appid=3, name="Exactly a year", playtime=60, lastPlayed=NOW - 365 * DAY, hltb=h(10)),  # in (<= 365 d)
         raw(appid=4, name="A year and a second", playtime=60, lastPlayed=NOW - 365 * DAY - 1, hltb=h(10)),  # out
         raw(appid=5, name="Extra only", playtime=60, lastPlayed=NOW - DAY, hltb=h(None, 7)),        # in (mainH falls back)
@@ -427,11 +429,25 @@ class InProgress(unittest.TestCase):
 
     def test_the_edges(self):
         got = {g.name for g in self.games if q.in_progress(g, PROG_TRIAGE)}
-        for name in ("Just under 80", "Exactly a year", "Extra only", "Deck only"):
+        for name in ("At 80 percent", "Just under 80", "Far past", "Exactly a year", "Extra only", "Deck only"):
             self.assertIn(name, got)
-        for name in ("At 80 percent", "A year and a second", "No HLTB", "Never launched", "No last played",
+        for name in ("A year and a second", "No HLTB", "Never launched", "No last played",
                      "Skipped", "Finished"):
             self.assertNotIn(name, got)
+
+    def test_playtime_is_not_a_cap(self):
+        def in_prog(playtime, lane="", last_played_days_ago=1, hltb=10):
+            g = q.normalize(raw(playtime=playtime, lastPlayed=NOW - last_played_days_ago * DAY,
+                                hltb={"main": hltb, "extra": None, "complete": None} if hltb else None), 0)
+            return q.in_progress(g, {g.appid: lane} if lane else {})
+
+        self.assertTrue(in_prog(playtime=479))    # was the last value under 80%
+        self.assertTrue(in_prog(playtime=480))    # was out at 80%
+        self.assertTrue(in_prog(playtime=600))    # at the length
+        self.assertTrue(in_prog(playtime=18000))  # 300 h on a 10 h game: still in, until given a lane
+        self.assertFalse(in_prog(playtime=18000, lane="done"))
+        self.assertFalse(in_prog(playtime=480, last_played_days_ago=366))
+        self.assertFalse(in_prog(playtime=480, hltb=None))
 
     def test_page_parity(self):
         run = run_node(

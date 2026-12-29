@@ -349,19 +349,22 @@ def in_backlog(g: Game, triage: Mapping[int, str]) -> bool:
     return play_state(g) != "played" and not is_closed(g, triage)
 
 
-# "In progress" (the page's PROG_RULE / inProgress): launched, not closed, a known length, under 80% of it played, and
-# played within the last year. Unknown length is never in progress. Separate from in_backlog and not part of the score.
-PROG_DONE_FRAC = 0.8
+# "In progress" (the page's PROG_RULE / inProgressAt): launched, not closed, a known length, and played within the last
+# year. Playtime is not compared with the length: a game stays in until it gets Done or Skip. Unknown length is never
+# in progress. Separate from in_backlog and not part of the score.
 PROG_RECENT_DAYS = 365
 clock: Callable[[], float] = time.time  # tests pin it; the page reads Date.now()
 
 
-def in_progress(g: Game, triage: Mapping[int, str]) -> bool:
-    h = length_hours(g)
+def _in_progress_at(g: Game, ln: str, now: float) -> bool:
     return bool(
-        g.playtime > 0 and not is_closed(g, triage) and h and g.playtime < PROG_DONE_FRAC * h * 60
-        and g.last_played > 0 and clock() - g.last_played <= PROG_RECENT_DAYS * 86400
+        g.playtime > 0 and ln not in ("skip", "done") and length_hours(g)
+        and g.last_played > 0 and now - g.last_played <= PROG_RECENT_DAYS * 86400
     )
+
+
+def in_progress(g: Game, triage: Mapping[int, str]) -> bool:
+    return _in_progress_at(g, lane_of(g, triage), clock())
 
 
 # Time left (the page's leftLen / timeLeftFor / timeLeft) is an estimate: the game's length minus playtime.

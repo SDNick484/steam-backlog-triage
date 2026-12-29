@@ -230,7 +230,7 @@ def expected_continue(lib):
     for g in lib["games"]:
         h = (g.get("hltb") or {}).get("main") or (g.get("hltb") or {}).get("extra")
         pt, lp = g.get("playtime") or 0, g.get("lastPlayed") or 0
-        if pt > 0 and h and pt < 0.8 * h * 60 and lp > 0 and now - lp <= 365 * 86400:
+        if pt > 0 and h and lp > 0 and now - lp <= 365 * 86400:
             out.append((lp, g["name"]))
     return [n for _, n in sorted(out, key=lambda t: (-t[0], t[1]))][:6]
 
