@@ -323,7 +323,9 @@ def expected_continue(lib):
 
 
 @unittest.skipIf(sync_playwright is None and not REQUIRE, "playwright is not installed")
-class ContinueShelf(unittest.TestCase):
+class ContinueShelfBase(unittest.TestCase):
+    """A Chromium, a served library and the helpers to open a page and watch it for problems."""
+
     @classmethod
     def setUpClass(cls):
         if sync_playwright is None:
@@ -363,6 +365,10 @@ class ContinueShelf(unittest.TestCase):
     def shelf(page):
         return page.eval_on_selector_all("#cont .pick h3", "els => els.map(e => e.textContent.trim())")
 
+
+
+@unittest.skipIf(sync_playwright is None and not REQUIRE, "playwright is not installed")
+class ContinueShelf(ContinueShelfBase):
     def test_shelf_lists_the_in_progress_games_newest_first(self):
         lib = fresh_library()
         want = expected_continue(lib)
@@ -450,6 +456,90 @@ class ContinueShelf(unittest.TestCase):
                 page = self.open("ask")
                 self.assertFalse(page.is_visible("#contSec"))
                 self.assertEqual(self.problems, [])
+
+
+PLAY_LOG = {"since": "2026-11-01", "days": [
+    {"date": "2026-11-01", "play": {"620": 600}},
+    {"date": "2026-11-15", "play": {"620": 840}},
+    {"date": "2026-12-13", "play": {"620": 1320, "400": 240}}]}
+
+
+def pace_library(playtime2w=0):
+    """One game to Continue: 22 h into 45 h, played an hour before the export."""
+    import time
+    now = int(time.time())
+    lib = fresh_library()
+    lib["exportedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+    for g in lib["games"]:
+        g["lastPlayed"] = 0
+    lib["games"][0].update(appid=620, name="Paced", playtime=22 * 60, lastPlayed=now - 3600, playtime2w=playtime2w,
+                           hltb={"main": 45, "extra": 60, "complete": None})
+    return lib
+
+
+@unittest.skipIf(sync_playwright is None and not REQUIRE, "playwright is not installed")
+class PaceOnTheShelf(ContinueShelfBase):
+    def paced(self, lib, status=200, body=PLAY_LOG):
+        """Open the list with api/play-history mocked; wait until the page has its answer."""
+        self.serve(lib)
+        self.context.route("**/api/play-history",
+                           lambda route: route.fulfill(status=status, content_type="application/json",
+                                                       body=json.dumps(body)))
+        with self.context.expect_event("requestfinished", lambda r: r.url.endswith("/api/play-history")):
+            page = self.open()
+        page.wait_for_timeout(200)   # the answer is parsed and the shelf drawn again
+        return page
+
+    def assert_only_the_404(self):
+        """Chromium reports any 404 itself; the page adds no error of its own."""
+        url = self.url + "api/play-history"
+        self.assertEqual(sorted(self.problems), sorted([
+            f"HTTP 404: {url}",
+            "console error: Failed to load resource: the server responded with a status of 404 (Not Found)"]))
+
+    def test_the_card_says_how_long_at_your_pace(self):
+        page = self.paced(pace_library())
+        page.wait_for_selector("#cont .cont-pace")
+        self.assertEqual(page.text_content("#cont .cont-pace"), "about 12 weeks at 2 h a week")
+        self.assertEqual(page.text_content("#cont .cont-of"), "≈ 23 h left · 22 h of ~45 h")
+        self.assertEqual(self.problems, [])
+
+    def test_no_route_and_no_two_week_figure_leaves_time_left_alone(self):
+        page = self.paced(pace_library(), status=404, body={})
+        card = page.inner_text("#cont .pick")
+        self.assertIn("≈ 23 h left", card)
+        self.assertNotIn("a week", card)
+        self.assert_only_the_404()
+
+    def test_no_route_falls_back_to_the_two_week_figure(self):
+        page = self.paced(pace_library(playtime2w=240), status=404, body={})
+        self.assertIn("at 2 h a week", page.inner_text("#cont .pick"))
+        self.assert_only_the_404()
+
+    def test_a_bad_body_is_ignored(self):
+        page = self.paced(pace_library(playtime2w=240), body={"days": "soon"})
+        self.assertIn("at 2 h a week", page.inner_text("#cont .pick"))
+        self.assertEqual(self.problems, [])
+
+    def test_the_log_is_fetched_once(self):
+        asked = []
+        self.serve(pace_library())
+        self.context.on("request", lambda r: asked.append(r.url) if r.url.endswith("/api/play-history") else None)
+        page = self.open()
+        page.click("#cont [data-lane=next]")
+        page.wait_for_timeout(300)
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(self.problems, [])
+
+    def test_an_empty_shelf_asks_for_no_log(self):
+        asked = []
+        self.serve(fresh_library(drop=("lastPlayed",)))
+        self.context.on("request", lambda r: asked.append(r.url) if r.url.endswith("/api/play-history") else None)
+        page = self.open()
+        page.wait_for_load_state("networkidle")
+        self.assertFalse(page.is_visible("#contSec"))
+        self.assertEqual(asked, [])
+        self.assertEqual(self.problems, [])
 
 
 if __name__ == "__main__":

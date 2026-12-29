@@ -63,7 +63,7 @@ Up next order) and serves the page and its JSON API. Sibling repos: `steam-wishl
 # Unit tests (node and openssl must be present; CI fails on any skip)
 REQUIRE_NODE=1 REQUIRE_OPENSSL=1 python3 -m unittest -v tests.test_server tests.test_export_endpoints \
   tests.test_exporter tests.test_run_export tests.test_privacy_scan tests.test_score_vectors \
-  tests.test_stats tests.test_backlog_query tests.test_access_jwt tests.test_ask tests.test_hardening tests.test_release
+  tests.test_stats tests.test_pace tests.test_backlog_query tests.test_access_jwt tests.test_ask tests.test_hardening tests.test_release
 
 # Page in Chromium: pip install -r tests/browser/requirements.txt && playwright install chromium
 REQUIRE_BROWSER=1 python3 -m unittest -v tests.browser.test_page tests.browser.test_filters \
