@@ -9,7 +9,9 @@ test to stay correct across midnight.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime
+import io
 import json
 import math
 import os
@@ -18,6 +20,7 @@ import threading
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # so `python -m unittest tests.test_history` works too
 
@@ -443,6 +446,202 @@ class Snapshots(unittest.TestCase):
         text = self.rows.read_text(encoding="utf-8")
         self.assertNotIn("7656119", text)
         self.assertNotIn("Test Persona", text)
+
+
+# ====================================================================== play_log.jsonl
+
+class PlayLogTest(unittest.TestCase):
+    """PlayLog: per-game playtime, only what changed, one line per local day."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="history-test-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.path = self.tmp / "play_log.jsonl"
+        self.log = backlog_server.PlayLog(str(self.path))
+
+    def seed(self, *lines: tuple[str, dict]) -> "backlog_server.PlayLog":
+        self.path.write_text("".join(json.dumps({"date": d, "play": p}) + "\n" for d, p in lines), encoding="utf-8")
+        return backlog_server.PlayLog(str(self.path))
+
+    def test_the_limits(self):
+        self.assertEqual((backlog_server.PlayLog.KEEP_DAYS, backlog_server.PlayLog.WINDOW_DAYS), (400, 63))
+
+    def test_the_baseline_then_only_what_changed_merged_by_day(self):
+        log, path = self.log, self.path
+        self.assertFalse(log.exists())
+        self.assertTrue(log.record("2026-12-01", {620: 100, 400: 0, 70: 30}))
+        self.assertTrue(log.exists())
+        self.assertEqual(read_lines(path), [{"date": "2026-12-01", "play": {"620": 100, "70": 30}}])
+        self.assertFalse(log.record("2026-12-02", {620: 100, 400: 0, 70: 30}))
+        self.assertEqual(len(read_lines(path)), 1)
+        self.assertTrue(log.record("2026-12-08", {620: 220, 400: 45, 70: 30}))
+        self.assertEqual(read_lines(path)[-1], {"date": "2026-12-08", "play": {"620": 220, "400": 45}})
+        self.assertTrue(log.record("2026-12-08", {620: 250, 400: 45, 70: 30}))
+        self.assertEqual(len(read_lines(path)), 2)
+        self.assertEqual(read_lines(path)[-1], {"date": "2026-12-08", "play": {"620": 250, "400": 45}})
+        self.assertFalse(backlog_server.PlayLog(str(path)).record("2026-12-09", {620: 250, 400: 45, 70: 30}))
+
+    def test_an_unchanged_record_reads_no_file(self):
+        self.log.record("2026-12-01", {620: 100})
+        os.unlink(self.path)
+        self.path.mkdir()  # any read or write would now raise
+        self.assertFalse(self.log.record("2026-12-02", {620: 100}))
+
+    def test_a_library_with_nothing_played_writes_no_file(self):
+        self.assertFalse(self.log.record("2026-12-01", {620: 0}))
+        self.assertFalse(self.path.exists())
+
+    def test_read_without_a_log(self):
+        self.assertEqual(self.log.read("2026-12-01"), {"since": None, "days": []})
+
+    def test_read_merges_everything_older_than_the_window(self):
+        log = self.seed(("2026-12-01", {"620": 100, "70": 30}), ("2026-12-08", {"620": 250, "400": 45}))
+        self.assertEqual(log.read("2027-03-01"), {"since": "2026-12-01", "days": [
+            {"date": "2026-12-08", "play": {"620": 250, "400": 45, "70": 30}}]})
+
+    def test_read_keeps_the_day_exactly_at_the_edge_of_the_window(self):
+        # 2027-03-05 minus 63 days is 2027-01-01.
+        log = self.seed(("2026-12-30", {"1": 1}), ("2026-12-31", {"1": 2, "2": 5}), ("2027-01-01", {"1": 3}),
+                        ("2027-03-05", {"2": 9}))
+        self.assertEqual(log.read("2027-03-05"), {"since": "2026-12-30", "days": [
+            {"date": "2026-12-31", "play": {"1": 2, "2": 5}},
+            {"date": "2027-01-01", "play": {"1": 3}},
+            {"date": "2027-03-05", "play": {"2": 9}}]})
+
+    def test_a_truncated_last_line_is_skipped_and_the_next_record_is_whole(self):
+        self.path.write_text('{"date": "2026-11-30", "play": {"620": 100}}\n{"date": "2026-12-0', encoding="utf-8")
+        log = backlog_server.PlayLog(str(self.path))
+        self.assertTrue(log.record("2026-12-02", {620: 130}))
+        self.assertEqual(read_lines(self.path), [{"date": "2026-11-30", "play": {"620": 100}},
+                                                 {"date": "2026-12-02", "play": {"620": 130}}])
+
+    def test_lines_that_are_not_play_lines_are_skipped(self):
+        self.path.write_text('not json\n[1]\n{"date": 5, "play": {}}\n{"date": "2026-12-01", "play": []}\n'
+                             '{"date": "soon", "play": {"1": 1}}\n'
+                             '{"date": "2026-12-02", "play": {"620": 100, "x": 4, "7": "9", "8": true}}\n',
+                             encoding="utf-8")
+        log = backlog_server.PlayLog(str(self.path))
+        self.assertEqual(log.read("2026-12-03"), {"since": "2026-12-02", "days": [
+            {"date": "2026-12-02", "play": {"620": 100}}]})
+
+    def test_lines_past_retention_fold_into_one_baseline_and_no_value_is_lost(self):
+        log = self.seed(("2026-01-01", {"1": 10, "2": 20}), ("2026-01-05", {"1": 15}), ("2026-06-01", {"3": 30}))
+        self.assertTrue(log.record("2027-03-01", {1: 15, 2: 20, 3: 30, 4: 40}))
+        # 2027-03-01 minus 400 days is 2026-01-25.
+        self.assertEqual(read_lines(self.path), [{"date": "2026-01-25", "play": {"1": 15, "2": 20}},
+                                                 {"date": "2026-06-01", "play": {"3": 30}},
+                                                 {"date": "2027-03-01", "play": {"4": 40}}])
+
+    def test_the_oldest_kept_day_keeps_its_own_values_when_older_lines_fold_into_it(self):
+        log = self.seed(("2026-01-01", {"1": 10, "2": 20}), ("2026-01-25", {"1": 99}))
+        log.record("2027-03-01", {1: 99, 2: 21})
+        self.assertEqual(read_lines(self.path)[0], {"date": "2026-01-25", "play": {"1": 99, "2": 20}})
+
+    def test_a_line_exactly_at_the_retention_limit_is_not_folded(self):
+        log = self.seed(("2026-01-25", {"1": 10}))
+        log.record("2027-03-01", {1: 11})
+        self.assertEqual([x["date"] for x in read_lines(self.path)], ["2026-01-25", "2027-03-01"])
+
+    def test_a_clock_that_went_backwards_merges_into_the_newest_line(self):
+        self.log.record("2026-12-01", {620: 100})
+        self.log.record("2026-12-08", {620: 200})
+        self.assertTrue(self.log.record("2026-12-03", {620: 210, 70: 5}))
+        self.assertEqual(read_lines(self.path), [{"date": "2026-12-01", "play": {"620": 100}},
+                                                 {"date": "2026-12-08", "play": {"620": 210, "70": 5}}])
+
+    def test_the_file_is_mode_600_and_no_temp_files_are_left(self):
+        self.log.record("2026-12-01", {620: 100})
+        self.log.record("2026-12-02", {620: 200})
+        self.assertEqual(oct(self.path.stat().st_mode & 0o777), "0o600")
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["play_log.jsonl"])
+
+    def test_a_file_that_cannot_be_written_raises_oserror_and_is_retried(self):
+        log = backlog_server.PlayLog(str(self.tmp / "nowhere" / "play_log.jsonl"))
+        with self.assertRaises(OSError):
+            log.record("2026-12-01", {620: 100})
+        with self.assertRaises(OSError):  # nothing was remembered as logged
+            log.record("2026-12-01", {620: 100})
+
+
+FIXTURE_PLAY = {str(g["appid"]): g["playtime"] for g in load_fixture_library()["games"] if g.get("playtime")}
+
+
+class PlayLogWiring(unittest.TestCase):
+    """App writing the play log, in-process on a fake clock."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="history-test-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.clock = Clock(2026, 3, 1, 20, 0, 0)  # already March 2nd in UTC
+        self.path = self.tmp / "play_log.jsonl"
+        atomic_write_json(self.tmp / "steam_backlog.json", load_fixture_library())
+
+    def app(self) -> "backlog_server.App":
+        return backlog_server.App(str(ROOT / "backlog.html"), str(self.tmp), [], now=self.clock)
+
+    def test_startup_records_the_baseline_on_the_local_date(self):
+        self.app()
+        self.assertEqual(read_lines(self.path), [{"date": "2026-03-01", "play": FIXTURE_PLAY}])
+
+    def test_a_new_library_on_a_later_day_adds_only_the_game_that_moved(self):
+        app = self.app()
+        self.clock.advance(days=1)
+        lib = load_fixture_library()
+        lib["games"][0]["playtime"] = 55
+        atomic_write_json(self.tmp / "steam_backlog.json", lib)
+        self.assertTrue(app.check_library())
+        self.assertEqual(read_lines(self.path)[1:], [{"date": "2026-03-02", "play": {"1001": 55}}])
+
+    def test_a_play_log_that_cannot_be_written_is_one_stderr_line_and_the_day_row_stands(self):
+        self.path.mkdir()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            app = self.app()
+            with app.lock:
+                app.record_history()
+        self.assertEqual(err.getvalue().count("history: could not write play_log.jsonl"), 1)
+        self.assertEqual(len(err.getvalue().splitlines()), 1)
+        self.assertEqual(len(history_rows(self.tmp / "history.jsonl")), 1)
+
+    def test_a_baseline_that_cannot_be_written_at_startup_does_not_stop_the_server(self):
+        err = io.StringIO()
+        with mock.patch.object(backlog_server, "atomic_write", side_effect=PermissionError("read-only")), \
+                contextlib.redirect_stderr(err):
+            self.app()
+        self.assertEqual(err.getvalue(), "history: could not write play_log.jsonl: read-only\n")
+
+
+class PlayLogHttp(unittest.TestCase):
+    def start(self, **kw) -> Server:
+        s = Server(**kw)
+        self.addCleanup(s.cleanup)
+        return s.start()
+
+    def test_startup_writes_one_baseline_and_an_unchanged_library_adds_nothing(self):
+        s = self.start()
+        path = s.data / "play_log.jsonl"
+        (line,) = read_lines(path)
+        self.assertEqual(line["play"], FIXTURE_PLAY)
+        before = path.read_bytes()
+        self.assertEqual(s.put("/api/triage", {"appid": 1001, "lane": "next"}).status, 200)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_an_existing_log_is_left_as_it_is_at_startup(self):
+        data = Path(tempfile.mkdtemp(prefix="history-test-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(data, ignore_errors=True))
+        text = b'{"date": "2026-01-01", "play": {"1002": 1}}\n{"date": "2026-01-0'
+        (data / "play_log.jsonl").write_bytes(text)
+        s = self.start(data_dir=data)
+        self.assertEqual((s.data / "play_log.jsonl").read_bytes(), text)
+
+    def test_a_play_log_that_cannot_be_written_never_fails_the_triage_write(self):
+        s = Server()
+        self.addCleanup(s.cleanup)
+        (s.data / "play_log.jsonl").mkdir()
+        s.start()
+        self.assertEqual(s.put("/api/triage", {"appid": 1001, "lane": "done"}).status, 200)
+        self.assertEqual(len(history_rows(s.data / "history.jsonl")), 1)
+        self.assertIn("history: could not write play_log.jsonl", s.log_text())
 
 
 class ListenQueue(unittest.TestCase):
