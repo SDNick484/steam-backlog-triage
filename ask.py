@@ -257,6 +257,11 @@ FILTER_PROPS = {
                        "description": "Which HLTB time the length uses: main (default), extra or complete."},
     "hours_min": {"type": "number", "minimum": 0, "maximum": 1000, "description": "Minimum HLTB hours."},
     "hours_max": {"type": "number", "minimum": 0, "maximum": 1000, "description": "Maximum HLTB hours."},
+    "time_left_max": {"type": "number", "minimum": 0, "maximum": 1000,
+                      "description": "At most this many hours of estimated play left: the HowLongToBeat length "
+                                     "(by length_measure) minus playtime, so a never-launched game counts its whole "
+                                     "length. Games past their usual length, with no length, or in skip or done "
+                                     "never match."},
     "deck": _enum_list(bq.DECK_BY_NAME, "Steam Deck ratings to keep."),
     "protondb": _enum_list(bq.TIERS, "ProtonDB tiers to keep."),
     "protondb_min": {"type": "string", "enum": list(bq.TIER_RANK), "description": "Lowest ProtonDB tier to keep."},
@@ -275,7 +280,7 @@ FILTER_PROPS = {
     "play_state": _enum_list(bq.PLAYS, "never = 0 min, tried = under 2 h, played = 2 h or more."),
     "lane": _enum_list(("next", "someday", "skip", "done", "none"), "Triage lanes; none = untriaged."),
     "progress": _enum_list(bq.PROGS, "Where and how far they have played. inprog = started, not skipped or finished, "
-                                     "under 80% of a known HLTB length and played in the last year (never true when "
+                                     "with a known HLTB length, and played in the last year (never true when "
                                      "the length is unknown); deck = any time on the Deck; unstarted = never launched; "
                                      "deckonly, mostdeck (half or more), mostelse, nodeck = share of playtime on the "
                                      "Deck. Matches any of them."),
@@ -296,15 +301,20 @@ TOOLS: list[tuple[str, Callable, str, dict]] = [
      "export is.", _obj()),
     ("find_games", bq.find_out,
      "Search the library with filters. Returns matching games (with appid), how many matched, and whether "
-     "filters had to be dropped to find any (exact=false, relaxed lists them).",
+     "filters had to be dropped to find any (exact=false, relaxed lists them). time_left_hours is an estimate "
+     "(HowLongToBeat length minus playtime, by length_measure); it is null when past_usual_length is true, the "
+     "length is unknown, or the game is in skip or done.",
      _obj({**FILTER_PROPS, "view": _VIEW,
            "sort": {"type": "string", "enum": list(bq.SORTS),
-                    "description": "score (couch score, default), short, name, recent, most (played), mc, deckplay (Deck playtime)."},
+                    "description": "score (couch score, default), short, name, recent, most (played), mc, deckplay "
+                                   "(Deck playtime), left (least estimated time left first; past the usual length "
+                                   "and unknown last)."},
            "limit": {"type": "integer", "minimum": 1, "maximum": 25, "description": "Rows (1-25, default 10)."},
            "offset": {"type": "integer", "minimum": 0, "description": "Rows to skip."}})),
     ("get_game", bq.game_out,
      "Full details for one game by app id or name: HLTB times, genres, tags, publishers, reviews, lane, note, Up next "
-     "position and score breakdown. An unclear name returns candidates.",
+     "position, score breakdown, and time_left_hours (an estimate, HowLongToBeat length minus playtime, under "
+     "main story) with past_usual_length. An unclear name returns candidates.",
      _obj({"game": {"type": "string", "description": "App id or name."}}, ["game"])),
     ("suggest_picks", bq.picks_out,
      "What to play next: backlog games ranked by couch score after the filters, with the score explained.",
@@ -337,9 +347,12 @@ controller support, plus their own triage. Answer from the tools only.
 - Triage puts a game in one lane: next (Up next, an ordered queue), someday, skip or done. No lane means
   untriaged. Play state comes from playtime: never (0 min), tried (under 2 h), played (2 h or more). The backlog
   is games that aren't played and aren't in skip or done.
-- "What was I playing" or "what's on the Deck": find_games with progress=["inprog"] (started, not finished, played in
-  the last year; sort recent) or progress=["deck"]; get_stats dimension where_played splits playtime by Deck share.
+- "What was I playing" or "what's on the Deck": find_games with progress=["inprog"] (started, not skipped or finished,
+  with a known HLTB length, and played in the last year; sort recent) or progress=["deck"]; get_stats dimension where_played splits playtime by Deck share.
   In progress is separate from the backlog, and a game with no HLTB length is never in progress.
+- "What can I finish in N hours" or "what is nearly done": find_games with time_left_max=N, sort='left', and
+  progress=['inprog'] when they mean games already started.
+  time_left_hours in any result is an estimate: say "about".
 - "What should I play": suggest_picks with the person's constraints. It ranks by the couch score, which favors
   unplayed, Deck Verified, shorter, better-reviewed games; Up next games get a large bonus, so they usually come first; the breakdown has the actual points.
   Explain picks from score_breakdown.

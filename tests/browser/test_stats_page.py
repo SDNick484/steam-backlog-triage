@@ -15,6 +15,7 @@ import os
 import random
 import re
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -200,6 +201,38 @@ class StatsPage(StatsBrowser):
         lines = csv_page.evaluate("navigator.clipboard.readText()").splitlines()
         self.assertTrue(lines[0].lower().startswith("value"))
         self.assertIn("Never on Deck,", "\n".join(lines))
+        self.assertEqual(self.problems, [])
+
+    def test_in_progress_tile_counts_games_and_time_left(self):
+        lib = json.loads(json.dumps(LIB))
+        for g in lib["games"]:
+            g["lastPlayed"] = 0
+        for g, playtime in zip(lib["games"], (240, 480, 700)):
+            g.update(playtime=playtime, lastPlayed=int(time.time()) - 3600, hltb={"main": 10})
+        self.serve(lib)
+        page = self.open(hash_="view=all")
+        self.assertRegex(page.inner_text("#statTiles"),
+                         r"In progress\s+3 games\s+≈ 8 h left · 1 past the usual length")
+        self.assertEqual(self.problems, [])
+
+    def test_in_progress_tile_separates_thousands(self):
+        lib = json.loads(json.dumps(LIB))
+        for g in lib["games"]:
+            g["lastPlayed"] = 0
+        lib["games"][0].update(playtime=66 * 60, lastPlayed=int(time.time()) - 3600, hltb={"main": 1300})
+        self.serve(lib)
+        page = self.open(hash_="view=all")
+        self.assertIn("≈ 1,234 h left", page.inner_text("#statTiles"))
+        self.assertEqual(self.problems, [])
+
+    def test_no_in_progress_tile_when_nothing_is_in_progress(self):
+        lib = json.loads(json.dumps(LIB))
+        for g in lib["games"]:
+            g["lastPlayed"] = 0
+        self.serve(lib)
+        page = self.open(hash_="view=all")
+        self.assertIn("Backlog length", page.inner_text("#statTiles"))
+        self.assertNotIn("In progress", page.inner_text("#statTiles"))
         self.assertEqual(self.problems, [])
 
     def test_a_tag_row_and_the_tag_filter_give_the_same_count(self):

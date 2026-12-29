@@ -161,7 +161,7 @@ table.heat{border-collapse:separate;border-spacing:3px;width:100%;min-width:440p
 .lenbar .track{height:6px;border-radius:3px;background:var(--surface-2);overflow:hidden;display:flex;gap:2px}
 .lenbar .track span{height:100%;background:var(--accent)}
 .lenbar .track span.x{background:color-mix(in oklab,var(--accent) 45%,var(--surface-2))}
-.lenbar small{font-size:12px;color:var(--muted)}
+.lenbar small,.g-len>small{font-size:12px;color:var(--muted)}
 #contSec{display:flex;flex-direction:column;gap:14px}
 #contSec[hidden]{display:none}
 .cont-of{font-size:13.5px;color:var(--ink-2)}
@@ -511,6 +511,7 @@ footer{font-size:12.5px;color:var(--muted);max-width:90ch}
         <select id="sort">
           <option value="score">Couch score</option>
           <option value="short">Shortest first</option>
+          <option value="left">Least time left</option>
           <option value="name">Name</option>
           <option value="recent">Recently played</option>
           <option value="most">Most played</option>
@@ -843,7 +844,8 @@ function median(xs) {
   const a = xs.slice().sort((x, y) => x - y), m = a.length >> 1;
   return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
 }
-// statsFor(games, { dsrc, laneOf, pubLabels, devLabels, tagLabels }) -> plain object. Pure: it never touches the page.
+// statsFor(games, { dsrc, laneOf, pubLabels, devLabels, tagLabels, now }) -> plain object. Pure: it never touches the page
+// or the clock (now is unix seconds; without it nothing is in progress).
 //   tiles: totals for the set. dims.<name> = { rows, unknown, known, total }:
 //   rows are { key, label, n, minutes, never, tried, played } (n games; a game with several genres, publishers or
 //   developers is counted once under each); unknown is the same shape or null; known counts games with a value.
@@ -867,7 +869,8 @@ function statsFor(games, opts) {
   };
   const unk = (d, key, label, g, st) => { const dim = dims[d]; if (!dim.unknown) dim.unknown = row(key, label); bump(dim.unknown, g, st); };
   const tiles = { games: games.length, minutes: 0, deckMinutes: 0, deckGames: 0, never: 0, tried: 0, played: 0,
-                  backlogGames: 0, backlogWithTime: 0, backlogHours: 0, mcMedian: null, mcCount: 0, rvMedian: null, rvCount: 0 };
+                  backlogGames: 0, backlogWithTime: 0, backlogHours: 0, mcMedian: null, mcCount: 0, rvMedian: null, rvCount: 0,
+                  inprog: { games: 0, minutes: 0, past: 0 } };
   const mcs = [], rvs = [];
   for (const g of games) {
     const st = playState(g), ln = laneOf(g) || "";
@@ -876,6 +879,12 @@ function statsFor(games, opts) {
       tiles.backlogGames++;
       const h = mainLen(g, dsrc);
       if (h !== null) { tiles.backlogWithTime++; tiles.backlogHours += h; }
+    }
+    if (inProgressAt(g, ln, o.now)) {
+      tiles.inprog.games++;
+      const left = timeLeftFor(g, dsrc, ln);
+      if (left === "past") tiles.inprog.past++;
+      else if (left !== null) tiles.inprog.minutes += left;
     }
     if (g.metacritic) mcs.push(g.metacritic);
     if (g.reviews && g.reviews.total > 0 && g.reviews.pct !== null) rvs.push(g.reviews.pct);
@@ -979,12 +988,15 @@ const LANE_F = ["none", "next", "someday", "skip", "done"];
 const PROGS = ["inprog", "deck", "unstarted", "deckonly", "mostdeck", "mostelse", "nodeck"];
 const SRCS = ["main", "extra", "complete"];
 const VIEWS = ["backlog", "next", "someday", "played", "closed", "all"];
-const SORTS = ["score", "short", "name", "recent", "most", "mc", "deckplay"];
+const SORTS = ["score", "short", "name", "recent", "most", "mc", "deckplay", "left"];
+// The "Time left" filter's presets, in hours.
+const LEFT_OPTS = [2, 5, 10, 20];
 const MC_OPTS = [60, 70, 75, 80, 85, 90];
 const DEFAULT_F = {
   q: "", view: "backlog", sort: "score",
   deck: [], gen: [], genUnk: false, gm: "any",
   dsrc: "main", dmin: null, dmax: null, dnone: false, durUnk: false,
+  lmax: null,
   pt: [], ptUnk: false,
   mc: null, mcmax: null, mcUnk: false,
   ymin: null, ymax: null, yrUnk: false,
@@ -1017,6 +1029,8 @@ function clean(raw) {
   r.dmax = numIn(o.dmax, 0, 1000);
   r.dnone = o.dnone === true;
   r.durUnk = o.durUnk === true;
+  const lmax = Number(o.lmax);
+  r.lmax = LEFT_OPTS.includes(lmax) ? lmax : null;
   r.pt = pickIn(o.pt, TIERS);
   r.ptUnk = o.ptUnk === true;
   const mc = Number(o.mc);
@@ -1105,7 +1119,7 @@ function activeCount() {
   const f = S.f;
   return [
     f.q.trim() !== "", f.deck.length > 0, f.gen.length > 0,
-    f.dnone || f.dmin !== null || f.dmax !== null, f.pt.length > 0,
+    f.dnone || f.dmin !== null || f.dmax !== null, f.lmax !== null, f.pt.length > 0,
     f.mc !== null || f.mcmax !== null, f.ymin !== null || f.ymax !== null, f.ctrl.length > 0,
     f.pub.length > 0, f.dev.length > 0, f.tag.length > 0, f.rv.length > 0, f.unk.length > 0,
     f.play.length > 0, f.lane.length > 0, f.notes !== "", f.prog.length > 0,
@@ -1190,11 +1204,13 @@ function currentTriage() { return S.source === "db" || S.source === "server" ? S
 function lane(g) { return currentTriage().get(g.appid) || ""; }
 const isClosed = (g) => ["skip", "done"].includes(lane(g));
 const inBacklog = (g) => playState(g) !== "played" && !isClosed(g);
-// "In progress" is separate from the backlog view: launched, not closed, a known length, under 80% of it played, and
-// played within the last year. A game with no HLTB time is never in progress (unknown, not zero). Not part of the score.
-const PROG_RULE = { doneFrac: 0.8, recentDays: 365 };
-const inProgress = (g) => g.playtime > 0 && !isClosed(g) && !!mainH(g) && g.playtime < PROG_RULE.doneFrac * mainH(g) * 60 &&
-  g.lastPlayed > 0 && Date.now() / 1000 - g.lastPlayed <= PROG_RULE.recentDays * 86400;
+// "In progress" is separate from the backlog view: launched, not closed, a known length, and played within the last
+// year. Playtime is not compared with the length: a game stays in until it gets Done or Skip. A game with no HLTB time
+// is never in progress (unknown, not zero). Not part of the score.
+const PROG_RULE = { recentDays: 365 };
+const inProgressAt = (g, ln, now) => g.playtime > 0 && ln !== "skip" && ln !== "done" && !!mainH(g) &&
+  g.lastPlayed > 0 && now - g.lastPlayed <= PROG_RULE.recentDays * 86400;
+const inProgress = (g) => inProgressAt(g, lane(g), Date.now() / 1000);
 const progMatch = (g, k) => (k === "inprog" ? inProgress(g) : k === "deck" ? g.deckPlaytime > 0 : whereKey(g) === k);
 
 // The one place the page reads a weight: the draft while tuning, else the saved weights, else all 1.
@@ -1233,6 +1249,11 @@ function fmtMin(m) {
   return `${h < 10 ? h.toFixed(1) : Math.round(h)} h`;
 }
 function fmtH(h) { return h < 10 ? (Math.round(h * 2) / 2).toString().replace(/\.0$/, "") : Math.round(h).toString(); }
+// A time left (minutes > 0) in fmtH's hours; what it would round to 0 reads "under 1 h".
+function fmtLeft(minutes) {
+  const h = fmtH(minutes / 60);
+  return h === "0" ? "under 1 h" : `${h} h`;
+}
 function ago(ts) {
   if (!ts) return "";
   const d = (Date.now() / 1000 - ts) / 86400;
@@ -1466,6 +1487,17 @@ function pickCard(g, i, why) {
 
 // Does a game pass the filter panel? (Show and search are applied in filtered().)
 function mainLen(g, src) { return g.hltb && g.hltb[src] != null ? g.hltb[src] : null; }
+// Time left is an estimate: the game's length minus playtime. The length is the "Length from" one; main falls back to
+// extras, as mainH does, and so does an unknown source.
+function leftLen(g, src) { return SRCS.includes(src) && src !== "main" ? mainLen(g, src) : mainH(g); }
+// Minutes left (> 0); "past" at or over the length; null when closed (Skip or Done) or the length is unknown.
+function timeLeftFor(g, src, ln) {
+  if (ln === "skip" || ln === "done") return null;
+  const h = leftLen(g, src);
+  if (!h) return null;
+  return g.playtime < h * 60 ? h * 60 - g.playtime : "past";
+}
+function timeLeft(g, src) { return timeLeftFor(g, src, lane(g)); }
 function passes(g) {
   const f = S.f;
   if (f.deck.length && !f.deck.includes(g.deck)) return false;
@@ -1482,6 +1514,10 @@ function passes(g) {
     if (f.dnone) { if (v !== null) return false; }
     else if (v === null) { if (!f.durUnk) return false; }
     else if ((f.dmin !== null && v < f.dmin) || (f.dmax !== null && v > f.dmax)) return false;
+  }
+  if (f.lmax !== null) {  // unknown and past the usual length never match
+    const left = timeLeft(g, f.dsrc);
+    if (typeof left !== "number" || left > f.lmax * 60) return false;
   }
   if (f.pt.length) {
     const tier = g.proton && g.proton.tier;
@@ -1530,10 +1566,14 @@ function passes(g) {
 const CONT_MAX = 6;
 function contCard(g) {
   const share = g.playtime > 0 ? Math.min(100, Math.max(0, Math.round((g.deckPlaytime / g.playtime) * 100))) : 0;
+  const left = timeLeft(g, S.f.dsrc);
+  const lead = typeof left === "number" ? `≈ ${fmtLeft(left)} left · ` : left === "past" ? "Past the usual length · " : "";
+  // Played plus left must add up, so "of" is the length the time left came from; main story when that is unknown.
+  const len = left === null ? mainH(g) : leftLen(g, S.f.dsrc);
   return `<article class="pick cont">
     <div class="pick-top"><span class="rank">${esc(ago(g.lastPlayed))}</span>${deckBadge(g.deck)}</div>
     <h3><a href="https://store.steampowered.com/app/${g.appid}/" target="_blank" rel="noopener" style="color:inherit;text-decoration:none">${esc(g.name)}</a></h3>
-    <p class="cont-of num">${esc(fmtMin(g.playtime))} of ~${esc(fmtH(mainH(g)))} h</p>
+    <p class="cont-of num">${esc(lead)}${esc(fmtMin(g.playtime))} of ~${esc(fmtH(len))} h</p>
     <div class="cont-share"><div class="cont-bar" role="img" aria-label="${share}% of playtime on Deck"><span style="width:${share}%"></span></div><small class="num">${share}% on Deck</small></div>
     <div class="spacer"></div>
     ${laneButtons(g, false)}
@@ -1578,7 +1618,10 @@ function filtered() {
   if (f.view === "next" && canEdit()) {
     return out.sort((a, b) => orderIndex(a) - orderIndex(b) || score(b) - score(a) || a.name.localeCompare(b.name));
   }
+  // "Least time left": past the usual length and unknown sort together, after every known time.
+  const leftKey = (g) => { const left = timeLeft(g, f.dsrc); return typeof left === "number" ? left : 1e12; };
   const cmp = {
+    left: (a, b) => leftKey(a) - leftKey(b),
     score: (a, b) => score(b) - score(a),
     short: (a, b) => (mainH(a) || 1e9) - (mainH(b) || 1e9),
     name: (a, b) => a.name.localeCompare(b.name),
@@ -1604,6 +1647,11 @@ function unkHtml(key) {
 // dimension's own values, since a game can't be both known and unknown.
 const UNK_FIELDS = { gen: ["gen", "genUnk"], pub: ["pub", "pubUnk"], dev: ["dev", "devUnk"], tag: ["tag", "tagUnk"], pt: ["pt", "ptUnk"],
                      mc: ["mc", "mcmax", "mcUnk"], yr: ["ymin", "ymax", "yrUnk"], ctrl: ["ctrl", "ctrlUnk"], rv: ["rv", "rvUnk"] };
+// One choice, unlike segHtml's lists: "Any" or a preset.
+function leftHtml() {
+  return `<p class="fhint">hours or less</p><div class="seg" role="group" aria-label="Time left, hours or less">${[null, ...LEFT_OPTS].map((v) =>
+    `<button type="button" data-lmax="${v ?? ""}" aria-pressed="${S.f.lmax === v}">${v === null ? "Any" : `${v} h`}</button>`).join("")}</div>`;
+}
 function onlyUnkHtml(dim) {
   return `<label class="unk"><input type="checkbox" data-fu="${dim}" ${S.f.unk.includes(dim) ? "checked" : ""}> Only unknown</label>`;
 }
@@ -1654,6 +1702,7 @@ function renderPanel() {
     `<div class="frow"><label>Length from<select data-fs="dsrc">${[["main", "Main story"], ["extra", "Main + extras"], ["complete", "Completionist"]].map(([v, l]) => `<option value="${v}" ${f.dsrc === v ? "selected" : ""}>${l}</option>`).join("")}</select></label></div>
      <div class="frow"><label>Min hours<input type="number" min="0" step="0.1" data-fs="dmin" value="${f.dmin ?? ""}"></label><label>Max hours<input type="number" min="0" step="0.1" data-fs="dmax" value="${f.dmax ?? ""}"></label></div>
      <label class="unk"><input type="checkbox" data-fb="dnone" ${f.dnone ? "checked" : ""}> Only games with no HLTB data</label>`, "durUnk"));
+  parts.push(fgroup("Time left", leftHtml()));
   parts.push(fgroup("ProtonDB tier",
     segHtml("pt", TIERS.map((t) => [t, TIER_LABELS[t]])) +
     (hasProton ? "" : `<p class="fhint">ProtonDB needs a newer export. Re-export to enable this filter.</p>`), "ptUnk", "pt"));
@@ -1713,12 +1762,14 @@ function gameRowHtml(g, opts) {
   const o = opts || {};
   const meta = [g.genres.slice(0, 3).join(", "), g.year, g.metacritic ? `MC ${g.metacritic}` : ""].filter(Boolean).join(" · ");
   const la = ago(g.lastPlayed);
+  const left = g.playtime > 0 ? timeLeft(g, S.f.dsrc) : null;
+  const leftLine = typeof left === "number" ? `<small class="num">≈ ${esc(fmtLeft(left))} left</small>` : "";
   const draggable = o.draggable ? ` draggable="true" data-drag="${g.appid}"` : "";
   return `<div class="row"${draggable}>
       <div class="g-name"><a href="https://store.steampowered.com/app/${g.appid}/" target="_blank" rel="noopener">${esc(g.name)}</a>${meta ? `<span class="g-meta">${esc(meta)}</span>` : ""}</div>
       <div class="g-play num">${fmtMin(g.playtime)}${g.deckPlaytime ? `<small>${fmtMin(g.deckPlaytime)} on Deck</small>` : ""}${la && g.playtime ? `<small>${la}</small>` : ""}</div>
       <div class="g-deck">${deckBadge(g.deck)}${protonChip(g)}</div>
-      <div class="g-len">${lenBar(g)}</div>
+      <div class="g-len">${lenBar(g)}${leftLine}</div>
       <div class="g-lanes">${laneButtons(g, false)}${editorHtml(g, o.ask)}</div>
     </div>`;
 }
@@ -1981,7 +2032,7 @@ function renderStats() {
   $("listH").textContent = "Statistics";
   const rows = selected();
   const t0 = performance.now();
-  S.stats = statsFor(rows, { dsrc: S.f.dsrc, laneOf: lane, pubLabels: S.pubLabels, devLabels: S.devLabels, tagLabels: S.tagLabels });
+  S.stats = statsFor(rows, { dsrc: S.f.dsrc, laneOf: lane, pubLabels: S.pubLabels, devLabels: S.devLabels, tagLabels: S.tagLabels, now: Date.now() / 1000 });
   S.lastStatsMs = performance.now() - t0;
   window.__statsMs = S.lastStatsMs;
   const t = S.stats.tiles, n = rows.length, nf = (x) => x.toLocaleString();
@@ -1998,6 +2049,11 @@ function renderStats() {
     return;
   }
   const lenName = { main: "main story", extra: "main + extras", complete: "completionist" }[S.f.dsrc];
+  const ip = t.inprog;
+  // From 100 h, fmtHours rounds as fmtLeft does and adds the thousands separator its neighbouring tiles have.
+  const ipLeft = ip.minutes >= 6000 ? fmtHours(ip.minutes / 60) : fmtLeft(ip.minutes);
+  const ipDetail = [ip.minutes ? `≈ ${ipLeft} left` : "", ip.past ? `${nf(ip.past)} past the usual length` : ""]
+    .filter(Boolean).join(" · ");
   $("statTiles").innerHTML = [
     tileHtml("Games in this view", nf(n), n !== S.games.length ? `of ${nf(S.games.length)} in the library` : ""),
     tileHtml("Time played", fmtHours(t.minutes / 60), `${fmtHours(t.deckMinutes / 60)} on the Deck`),
@@ -2008,6 +2064,7 @@ function renderStats() {
     tileHtml("Played 2 h or more", nf(t.played), pct(t.played) + " of the games"),
     tileHtml("Backlog length", t.backlogWithTime ? fmtHours(t.backlogHours) : "No data",
       `${lenName}; ${nf(t.backlogWithTime)} of ${nf(t.backlogGames)} backlog games have a time`),
+    ip.games ? tileHtml("In progress", `${nf(ip.games)} ${ip.games === 1 ? "game" : "games"}`, ipDetail) : "",
     tileHtml("Median Metacritic", t.mcMedian === null ? "None" : String(Math.round(t.mcMedian * 10) / 10), `${nf(t.mcCount)} games have a score`),
     tileHtml("Median Steam review", t.rvMedian === null ? "None" : Math.round(t.rvMedian) + "%", `${nf(t.rvCount)} games with reviews`),
   ].join("");
@@ -2135,6 +2192,7 @@ document.addEventListener("click", (e) => {
   if (t.dataset.csv !== undefined) { copyPlain(csvFor(t.dataset.csv), t); return; }
   if (t.dataset.lane) { setLane(Number(t.dataset.appid), t.dataset.lane); return; }
   if (t.dataset.fa !== undefined) { toggleArr(t.dataset.fa, t.dataset.fv); return; }
+  if (t.dataset.lmax !== undefined) { S.f.lmax = t.dataset.lmax; S.f = clean(S.f); apply(); return; }
   if (t.classList.contains("cell") && t.dataset.deck !== undefined) {
     const d = Number(t.dataset.deck), l = t.dataset.len;
     const same = S.f.view === "backlog" && durKey(S.f) === l && S.f.deck.length === 1 && S.f.deck[0] === d;
