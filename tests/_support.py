@@ -441,7 +441,7 @@ DEFAULT_TAG_IDS = [29482, 4026, 122]  # Souls-like, Difficult, RPG
 def default_owned_games() -> list[dict]:
     """What GetOwnedGames returns: deliberately out of name order, to check the exporter sorts."""
     return [
-        {"appid": 2003, "name": "Test Game Charlie", "playtime_forever": 600, "playtime_deck_forever": 120,
+        {"appid": 2003, "name": "Test Game Charlie", "playtime_forever": 600, "playtime_deck_forever": 120, "playtime_2weeks": 95,
          "rtime_last_played": 1710000000},
         {"appid": 2001, "name": "test game alpha", "playtime_forever": 0},
         {"appid": 2004, "name": "Test Game Delta", "playtime_forever": 5, "rtime_last_played": 1700000000},

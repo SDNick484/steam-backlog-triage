@@ -8,6 +8,7 @@ Standard library only:  python3 -m unittest discover -s tests -v
 """
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import re
@@ -709,6 +710,63 @@ class Order(SmallResource, Base):
         self.assertEqual(ok.json()["previous"], [1145360, 620, 753640])
 
 
+# ====================================================================== GET /api/play-history
+
+class PlayHistory(Base):
+    seed = False
+    LIBRARY = {"games": [{"appid": 620, "name": "A", "playtime": 754}, {"appid": 621, "name": "B", "playtime": 0}]}
+
+    def restart_with(self, log: str | None = None, library: bool = True):
+        """A fresh server over a data directory holding the library and, if given, this play log."""
+        srv = Server(seed=False)
+        self.addCleanup(srv.cleanup)
+        if library:
+            seed_library(srv.data, self.LIBRARY)
+        if log is not None:
+            (srv.data / "play_log.jsonl").write_text(log, encoding="utf-8")
+        return srv.start()
+
+    def test_serves_the_baseline_written_at_startup(self):
+        before = datetime.date.today().isoformat()
+        r = self.restart_with().get("/api/play-history")
+        after = datetime.date.today().isoformat()
+        self.assertEqual(r.status, 200)
+        body = r.json()
+        self.assertIn(body["since"], (before, after))
+        self.assertEqual(body, {"since": body["since"], "days": [{"date": body["since"], "play": {"620": 754}}]})
+
+    def test_no_log_is_the_empty_body(self):
+        r = self.srv.get("/api/play-history")
+        self.assertEqual((r.status, r.json()), (200, {"since": None, "days": []}))
+        self.assertFalse((self.srv.data / "play_log.jsonl").exists(), "reading writes nothing")
+
+    def test_a_log_that_cannot_be_read_is_the_empty_body(self):
+        (self.srv.data / "play_log.jsonl").mkdir()
+        r = self.srv.get("/api/play-history")
+        self.assertEqual((r.status, r.json()), (200, {"since": None, "days": []}))
+
+    def test_lines_older_than_the_window_arrive_folded_into_one(self):
+        today = datetime.date.today().isoformat()
+        log = "".join(json.dumps({"date": d, "play": p}) + "\n" for d, p in (
+            ("2000-01-01", {"620": 10, "621": 5}), ("2000-01-02", {"620": 20}), (today, {"620": 754})))
+        r = self.restart_with(log).get("/api/play-history")
+        self.assertEqual(r.json(), {"since": "2000-01-01", "days": [
+            {"date": "2000-01-02", "play": {"620": 20, "621": 5}}, {"date": today, "play": {"620": 754}}]})
+
+    def test_etag_and_head_work_as_for_history(self):
+        s = self.restart_with()
+        first = s.get("/api/play-history")
+        self.assertEqual(first.headers["etag"], etag_of(first.body))
+        self.assertEqual(first.headers["cache-control"], "no-store")
+        again = s.get("/api/play-history", {"If-None-Match": first.headers["etag"]})
+        self.assertEqual((again.status, again.body), (304, b""))
+        head = s.req("HEAD", "/api/play-history")
+        self.assertEqual((head.status, head.body, head.headers["etag"]), (200, b"", first.headers["etag"]))
+
+    def test_history_body_keeps_its_keys(self):
+        self.assertEqual(set(self.restart_with().get("/api/history").json()), {"days", "lanes"})
+
+
 # ====================================================================== the README's route table
 
 class ReadmeRouteTable(unittest.TestCase):
@@ -747,7 +805,8 @@ class ReadmeRouteTable(unittest.TestCase):
                    ("GET", "/api/prefs"), ("PUT", "/api/prefs"),  # test_prefs.py
                    ("POST", "/api/export"), ("GET", "/api/export/status"),  # these two: test_export_endpoints.py
                    ("GET", "/api/run-status"),  # test_hardening.py
-                   ("GET", "/api/history")}  # test_history.py
+                   ("GET", "/api/history"),  # test_history.py
+                   ("GET", "/api/play-history")}  # PlayHistory, above
         self.assertEqual(set(self.routes()), covered)
 
 

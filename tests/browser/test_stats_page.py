@@ -369,6 +369,40 @@ def expected_months(rows: list[dict], events: list[dict]) -> dict[str, tuple[int
 
 
 @unittest.skipIf(sync_playwright is None and not REQUIRE, "playwright is not installed")
+class OverallPace(StatsBrowser):
+    """The line under the In progress tile: how long the games in progress take at the overall pace."""
+
+    def stats(self, days):
+        now = int(time.time())
+        lib = json.loads(json.dumps(LIB))
+        for g in lib["games"]:
+            g["lastPlayed"] = 0
+        lib["games"][0].update(name="Paced", playtime=10 * 60, lastPlayed=now - 3600,
+                               hltb={"main": 45, "extra": 60, "complete": None})
+        self.serve(lib, before_start=lambda data: write_history(data, history_rows(days), []))
+        with self.context.expect_event("requestfinished", lambda r: r.url.endswith("/api/history")):
+            page = self.open("/stats", "view=all")
+        page.wait_for_selector("#trendSec:not([hidden])", timeout=15000)
+        return page
+
+    def test_the_line_appears_with_28_days_of_history(self):
+        page = self.stats(28)                     # 1 h a day; 35 h left is 5 weeks
+        page.wait_for_selector("#overallPace:not([hidden])")
+        self.assertEqual(page.text_content("#overallPace"), "At about 7 h a week, that is about 5 weeks")
+        self.assertIn("In progress", page.inner_text(".tile:has(#overallPace)"))
+        page.click("[data-metric=hours]")          # a re-render keeps it
+        self.assertEqual(page.text_content("#overallPace"), "At about 7 h a week, that is about 5 weeks")
+        self.assertEqual(self.problems, [])
+
+    def test_the_line_is_absent_with_7_days(self):
+        page = self.stats(7)
+        self.assertIn("In progress", page.inner_text("#statTiles"))
+        self.assertFalse(page.is_visible("#overallPace"))
+        self.assertNotIn("a week", page.inner_text("#statTiles"))
+        self.assertEqual(self.problems, [])
+
+
+@unittest.skipIf(sync_playwright is None and not REQUIRE, "playwright is not installed")
 class TrendSection(StatsBrowser):
     """/stats "Trend": two lines, the monthly added-versus-closed bars and the finished list, from /api/history."""
 

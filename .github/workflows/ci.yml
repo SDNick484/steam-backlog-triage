@@ -60,6 +60,7 @@ jobs:
             tests.test_privacy_scan \
             tests.test_score_vectors \
             tests.test_stats \
+            tests.test_pace \
             tests.test_backlog_query \
             tests.test_access_jwt \
             tests.test_ask \

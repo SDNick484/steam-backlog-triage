@@ -17,6 +17,8 @@ Standard library only. Serves:
   PUT  /api/prefs       {"weights": {"deck": 1.5}}  (body required; absent keys reset to 1, {"weights": {}} resets all; max 4 KB)
   GET  /api/history     {"days": [...], "lanes": [...]}: one row of counts per day (history.jsonl) and every
                         lane change (lane_log.jsonl), oldest first; read-only, the server writes both files
+  GET  /api/play-history {"since": date or null, "days": [{"date": ..., "play": {appid: minutes}}]}: the play
+                         log's last 63 days, older lines folded into one; read-only
   PUT  /api/order       {"order": [620, 1145360, ...]}  (a list of distinct app ids)
   POST /api/export      start a library export (run-export.sh) in the background
   GET  /api/export/status   the running or last export: state, phase, progress, recent log lines
@@ -31,12 +33,14 @@ Standard library only. Serves:
 Notes, order and the score weights live in notes.json, order.json and prefs.json next to triage.json. History lives beside them:
 lane_log.jsonl gets one line for every lane change that reaches the server (the page's or anyone else's),
 and history.jsonl one row per local day, written after a lane change and after a new library appears.
+play_log.jsonl keeps per-game playtime, only what changed, one line per local day; it is written at the same times,
+and once at startup when it doesn't exist yet.
 
 Every response carries X-Backlog-Server: 1 and X-Backlog-Api: 2 (the API version), plus
 X-Content-Type-Options: nosniff, Referrer-Policy: same-origin and Content-Security-Policy: frame-ancestors
 'none'. PUT, POST and DELETE answer 403 to a request the browser marks as cross-site. GET
-/api/library, /api/triage, /api/notes, /api/order, /api/prefs and /api/history send an ETag and honor If-None-Match,
-answering 304 when it still matches. Their PUTs honor an optional If-Match (412 if the
+/api/library, /api/triage, /api/notes, /api/order, /api/prefs, /api/history and /api/play-history send an ETag and
+honor If-None-Match, answering 304 when it still matches. Their PUTs honor an optional If-Match (412 if the
 resource changed since that ETag) and return the previous value; with no If-Match they
 behave as they always did.
 
@@ -74,6 +78,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import ask
@@ -99,6 +104,7 @@ STALE_SECONDS = 10 * 86400      # a library older than this is stale: the banner
 ERROR_CLASSES = ("steam", "hltb", "details", "other")  # run_status.json's error_class, besides null
 LANE_LOG_MAX = 50_000           # lines kept in lane_log.jsonl; the oldest go first
 HISTORY_DAILY_DAYS = 730        # history.jsonl keeps a row per day this long, then the last row of each month
+PLAY_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")  # the dates play_log.jsonl holds
 LIBRARY_POLL_SECONDS = 30       # how often the server looks for an export that cron wrote
 
 # The short commit this code came from. .gitattributes marks this file export-subst, so `git archive` fills the
@@ -281,6 +287,104 @@ class History:
         atomic_write(self.days_path, "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in out).encode())
 
 
+class PlayLog:
+    """play_log.jsonl in the data directory: per-game playtime in minutes, one line per local day, holding only
+    the games whose value differs from the last logged one: {"date": "2026-12-28", "play": {"620": 754}}. The
+    first line is the baseline, every game with playtime above 0. Lines older than KEEP_DAYS are folded into one.
+
+    Not thread-safe by itself. App.lock is held around each call, as for History. Callers treat OSError as "the
+    play log is unavailable". The file is only ever rewritten whole with atomic_write; a line that isn't valid
+    (a truncated one, say) is skipped, and gone at the next rewrite."""
+
+    KEEP_DAYS = 400
+    WINDOW_DAYS = 63
+
+    def __init__(self, path: str):
+        self.path = path
+        self._last: dict[str, int] = {}  # each game's last logged minutes, so "nothing changed" reads no file
+        try:
+            for line in self._lines():
+                self._last.update(line["play"])
+        except OSError:
+            pass  # record() meets the same error and raises it
+
+    def exists(self) -> bool:
+        return os.path.exists(self.path)
+
+    def _lines(self) -> list[dict]:
+        """The valid lines, oldest date first; none when there is no file. Other OSErrors are raised."""
+        out: list[dict] = []
+        try:
+            with open(self.path, encoding="utf-8", errors="replace") as f:
+                for text in f:
+                    try:
+                        r = json.loads(text)
+                        date, play = r["date"], r["play"]
+                        if not (PLAY_DATE.fullmatch(date) and isinstance(play, dict)):
+                            continue
+                        datetime.date.fromisoformat(date)
+                    except (ValueError, KeyError, TypeError, RecursionError):
+                        continue
+                    out.append({"date": date, "play": {k: v for k, v in play.items()
+                                                       if k.isascii() and k.isdigit() and type(v) is int}})
+        except FileNotFoundError:
+            pass
+        out.sort(key=lambda r: r["date"])
+        return out
+
+    @staticmethod
+    def _fold(lines: list[dict]) -> dict[str, int]:
+        """Each game's newest value in `lines`, which are oldest first."""
+        play: dict[str, int] = {}
+        for line in lines:
+            play.update(line["play"])
+        return play
+
+    def record(self, date: str, playtimes: Mapping[int, int]) -> bool:
+        """Log the games whose minutes differ from the last logged value (none logged counts as 0), merging into
+        the line for `date`. A date before the newest line's (the clock went back) merges into the newest line.
+        Returns False, touching no file, when nothing differs."""
+        changed = {str(a): m for a, m in playtimes.items() if m != self._last.get(str(a), 0)}
+        if not changed:
+            return False
+        lines = self._lines()
+        if not lines:  # deleted or emptied since it was last logged: start again with a whole baseline
+            self._last.clear()
+            changed = {str(a): m for a, m in playtimes.items() if m > 0}
+            if not changed:
+                return False
+        if lines and date <= lines[-1]["date"]:
+            date = lines[-1]["date"]
+            lines[-1]["play"].update(changed)
+        else:
+            lines.append({"date": date, "play": changed})
+        cutoff = (datetime.date.fromisoformat(date) - datetime.timedelta(days=self.KEEP_DAYS)).isoformat()
+        if lines[0]["date"] < cutoff:
+            # Everything older, and the cutoff day's own line (whose values win), become one line on that day.
+            old = [r for r in lines if r["date"] <= cutoff]
+            lines = [{"date": cutoff, "play": self._fold(old)}, *lines[len(old):]]
+        atomic_write(self.path, "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in lines).encode())
+        self._last.update(changed)
+        return True
+
+    def read(self, today: str) -> dict:
+        """{"since": the first line's date, "days": lines}: the lines of the last WINDOW_DAYS days, preceded by
+        one line folding everything older, dated with the newest date among those. No log, or one that can't be
+        read, is since None and no days."""
+        try:
+            lines = self._lines()
+        except OSError:
+            lines = []
+        if not lines:
+            return {"since": None, "days": []}
+        start = (datetime.date.fromisoformat(today) - datetime.timedelta(days=self.WINDOW_DAYS)).isoformat()
+        old = [r for r in lines if r["date"] < start]
+        days = lines[len(old):]
+        if old:
+            days = [{"date": old[-1]["date"], "play": self._fold(old)}, *days]
+        return {"since": lines[0]["date"], "days": days}
+
+
 ETAG_TOKEN = re.compile(r'(?:W/)?"[^"]*"|\*')
 
 
@@ -316,6 +420,7 @@ class App:
         self.head = SKELETON_HEAD.replace("{config}", config_script({"nav": nav}))
         self.lock = threading.Lock()
         self.history = History(self.data_dir, now)
+        self.play_log = PlayLog(os.path.join(self.data_dir, "play_log.jsonl"))
         # The library is 1-2 MB, so its ETag is remembered per (inode, mtime, size). Every writer
         # replaces the file atomically (new inode), which makes that key safe.
         self._lib_mu = threading.Lock()
@@ -332,6 +437,16 @@ class App:
         # snapshot of anything new). None until there is a library.
         self._hist_mu = threading.Lock()
         self._hist_etag: str | None = self._library_etag_or_none()
+        # The one write at startup: a play log that doesn't exist yet gets its baseline from the cached library.
+        # Best effort: a library that can't be turned into numbers must not stop the server from starting.
+        if not self.play_log.exists():
+            try:
+                games = self.games_cached()
+                if games is not None:
+                    with self.lock:
+                        self._record_play(games)
+            except Exception as e:
+                sys.stderr.write(f"play log: could not write the baseline: {e}\n")
 
     def _library_etag_or_none(self) -> str | None:
         try:
@@ -415,6 +530,14 @@ class App:
             self.history.record_day(backlog_query.history_row(games, triage))
         except OSError as e:
             sys.stderr.write(f"history: could not write history.jsonl: {e}\n")
+        self._record_play(games)
+
+    def _record_play(self, games: list) -> None:
+        """Log the playtimes that changed, under today's local date. Call with self.lock held. Best effort."""
+        try:
+            self.play_log.record(self.history.now().date().isoformat(), {g.appid: int(g.playtime) for g in games})
+        except OSError as e:
+            sys.stderr.write(f"history: could not write play_log.jsonl: {e}\n")
 
     def check_library(self) -> bool:
         """Record a row when the library file is not the one history last saw (an export from this server,
@@ -480,6 +603,10 @@ class App:
 
     def read_history(self) -> dict:
         return self.history.read()
+
+    def read_play_history(self) -> dict:
+        """The GET /api/play-history body, by the clock that dates the log. Call with self.lock held."""
+        return self.play_log.read(self.history.now().date().isoformat())
 
     def read_run_status(self) -> dict | None:
         """run_status.json as the exporter wrote it, checked for shape; None if absent or not that shape."""
@@ -970,6 +1097,8 @@ def make_handler(app: App):
                 return self.small_resource(app.read_prefs)
             if path == "/api/history":
                 return self.small_resource(app.read_history)
+            if path == "/api/play-history":
+                return self.small_resource(app.read_play_history)
             if path == "/api/export/status":
                 return self.export_status()
             if path == "/api/ask/status":

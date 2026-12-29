@@ -165,6 +165,7 @@ table.heat{border-collapse:separate;border-spacing:3px;width:100%;min-width:440p
 #contSec{display:flex;flex-direction:column;gap:14px}
 #contSec[hidden]{display:none}
 .cont-of{font-size:13.5px;color:var(--ink-2)}
+.cont-pace{font-size:12px;color:var(--muted)}
 .cont-bar{height:6px;border-radius:3px;background:var(--surface-2);overflow:hidden}
 .cont-bar span{display:block;height:100%;background:var(--accent)}
 .cont-share{display:flex;flex-direction:column;gap:4px}
@@ -688,6 +689,8 @@ const S = {
   statQ: { pub: "", dev: "", tag: "" },             // statistics: text typed in the publisher / developer / tag search
   yearStep: 1,               // statistics: 1 = by year, 10 = by decade
   hist: null,                // api/history: { days, lanes } (self-hosted, stats view), null when unavailable
+  playLog: null,             // api/play-history: { since, days } (self-hosted, list view), null when unavailable
+  playAsked: false,          // the play log is asked for once per installed library
   trendRange: "365",         // statistics Trend: "90", "365" or "all"
   trendOpen: new Map(),      // Trend details elements the person opened or closed
   trendW: 0,
@@ -768,6 +771,7 @@ function normalizeExtras(g) {
   const names = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim()).slice(0, 10) : []);
   const r = g.reviews;
   return {
+    playtime2w: Math.max(0, n(g.playtime2w) || 0),
     publishers: names(g.publishers),
     developers: names(g.developers),
     tags: names(g.tags),
@@ -1213,6 +1217,60 @@ const inProgressAt = (g, ln, now) => g.playtime > 0 && ln !== "skip" && ln !== "
 const inProgress = (g) => inProgressAt(g, lane(g), Date.now() / 1000);
 const progMatch = (g, k) => (k === "inprog" ? inProgress(g) : k === "deck" ? g.deckPlaytime > 0 : whereKey(g) === k);
 
+// <pace-core>
+// How long a game's time left takes at your pace. A forecast from weekly data: always "about", never days. Only the
+// page has it (backlog_query.py and Ask do not). Pure, so tests/test_pace.py runs this block under node.
+const PACE = { maxDays: 56, minDays: 28, recentDays: 28, floorMin: 30, overallMinDays: 14 };
+// The play log's usable days (the server sends them oldest first). The body is untrusted.
+const playDays = (log) => (log && Array.isArray(log.days) ? log.days.filter((d) =>
+  d && !isNaN(dayMs(d.date)) && d.play && typeof d.play === "object" && !Array.isArray(d.play)) : []);
+function cleanPlayLog(body) {
+  if (!body || !Array.isArray(body.days)) return null;
+  return { since: typeof body.since === "string" ? body.since : null,
+           days: playDays(body).sort((a, b) => dayMs(a.date) - dayMs(b.date)) };
+}
+// A game's total minutes on `date`: its newest value logged on or before that day, else 0.
+function playAt(log, appid, date) {
+  let v = 0;
+  for (const d of playDays(log)) {
+    const x = d.play[String(appid)];
+    if (dayMs(d.date) <= dayMs(date) && Number.isFinite(x)) v = x;
+  }
+  return v;
+}
+// Minutes a week, measured between two logged days, else from Steam's two-week figure. `exportedAt` in unix seconds.
+function paceFor(g, log, exportedAt) {
+  if (!(g.lastPlayed > 0) || exportedAt - g.lastPlayed > PACE.recentDays * 86400) return null;
+  const days = playDays(log);
+  let pace = g.playtime2w / 2;
+  if (days.length >= 2) {
+    const b = days[days.length - 1];
+    const a = days.find((d) => dayMs(b.date) - dayMs(d.date) <= PACE.maxDays * DAY_MS);
+    const span = (dayMs(b.date) - dayMs(a.date)) / DAY_MS;
+    if (span >= PACE.minDays) pace = (playAt(log, g.appid, b.date) - playAt(log, g.appid, a.date)) / (span / 7);
+  }
+  return pace >= PACE.floorMin ? pace : null;
+}
+// Hours a week across the library, from the history rows' playHours.
+function overallPace(rows) {
+  const known = rows.filter((r) => Number.isFinite(r.playHours));
+  if (!known.length) return null;
+  const last = known[known.length - 1];
+  const first = known.find((r) => dayMs(last.date) - dayMs(r.date) <= PACE.maxDays * DAY_MS);
+  const span = (dayMs(last.date) - dayMs(first.date)) / DAY_MS;
+  if (span < PACE.overallMinDays) return null;
+  const pace = (last.playHours - first.playHours) / (span / 7);
+  return pace >= PACE.floorMin / 60 ? pace : null;
+}
+const fmtPaceH = (hours) => String(Math.round(hours * 2) / 2);   // to the nearest half hour, without ".0"
+function fmtSpan(weeks) {
+  if (weeks < 1) return "under a week";
+  if (weeks < 1.5) return "about 1 week";
+  if (weeks <= 12) return `about ${Math.round(weeks)} weeks`;
+  return `about ${Math.max(3, Math.round(weeks / 4.345))} months`;
+}
+// </pace-core>
+
 // The one place the page reads a weight: the draft while tuning, else the saved weights, else all 1.
 function liveWeights() { return S.wDraft || S.weights || DEFAULT_W; }
 // score() term by term: [key, label, points]. Zero terms are left out (play stays); "+ 0" turns -0 into 0.
@@ -1332,6 +1390,8 @@ function setLibrary(games, source, meta) {
   S.byId = new Map(games.map((g) => [g.appid, g]));
   S.source = source;
   S.meta = meta || null;
+  S.playAsked = false;                          // a new library: ask for the log again
+  if (source !== "server") S.playLog = null;    // the server's log belongs to the server's library only
   S.shown = PAGE;
   render();
   renderHealth();
@@ -1570,10 +1630,14 @@ function contCard(g) {
   const lead = typeof left === "number" ? `≈ ${fmtLeft(left)} left · ` : left === "past" ? "Past the usual length · " : "";
   // Played plus left must add up, so "of" is the length the time left came from; main story when that is unknown.
   const len = left === null ? mainH(g) : leftLen(g, S.f.dsrc);
+  const at = Date.parse((S.meta && S.meta.exportedAt) || "") / 1000;
+  const pace = typeof left === "number" ? paceFor(g, S.playLog, isNaN(at) ? Date.now() / 1000 : at) : null;
+  const paceLine = pace === null ? "" : `<p class="cont-pace num">${esc(`${fmtSpan(left / pace)} at ${fmtPaceH(pace / 60)} h a week`)}</p>`;
   return `<article class="pick cont">
     <div class="pick-top"><span class="rank">${esc(ago(g.lastPlayed))}</span>${deckBadge(g.deck)}</div>
     <h3><a href="https://store.steampowered.com/app/${g.appid}/" target="_blank" rel="noopener" style="color:inherit;text-decoration:none">${esc(g.name)}</a></h3>
     <p class="cont-of num">${esc(lead)}${esc(fmtMin(g.playtime))} of ~${esc(fmtH(len))} h</p>
+    ${paceLine}
     <div class="cont-share"><div class="cont-bar" role="img" aria-label="${share}% of playtime on Deck"><span style="width:${share}%"></span></div><small class="num">${share}% on Deck</small></div>
     <div class="spacer"></div>
     ${laneButtons(g, false)}
@@ -1584,6 +1648,17 @@ function renderContinue() {
     .sort((a, b) => b.lastPlayed - a.lastPlayed || a.name.localeCompare(b.name)).slice(0, CONT_MAX);
   $("contSec").hidden = !top.length;
   $("cont").innerHTML = top.map(contCard).join("");
+  if (top.length && S.server && S.source === "server" && !S.playAsked) loadPlayLog();
+}
+// The play log, for the pace lines. Without it (an older server, a bad answer) pace comes from Steam's figure alone.
+async function loadPlayLog() {
+  S.playAsked = true;
+  try {
+    const r = await fetch(API("api/play-history"), { cache: "no-store" });
+    if (!r.ok) return;
+    S.playLog = cleanPlayLog(await r.json());
+  } catch (e) { return; }
+  if (S.playLog) renderContinue();
 }
 
 function renderPicks() {
@@ -1880,7 +1955,8 @@ function cleanDay(r) {
   if (!r || typeof r !== "object") return null;
   const t = dayMs(r.date), num = (v) => (typeof v === "number" && isFinite(v) ? v : null);
   if (isNaN(t) || num(r.games) === null || num(r.backlog) === null) return null;
-  return { t, date: r.date, games: r.games, backlog: r.backlog, hours: num(r.backlogHours), withTime: num(r.backlogWithTime) };
+  return { t, date: r.date, games: r.games, backlog: r.backlog, hours: num(r.backlogHours), withTime: num(r.backlogWithTime),
+           playHours: num(r.playHours) };
 }
 async function loadHistory() {
   S.hist = null;
@@ -2023,8 +2099,17 @@ function renderTrend() {
     `<p class="fhint">Added is how much the library grew between recorded days. Closed counts games moved to Done or Skip.</p>${trendTableHtml(months)}</div>`;
 }
 
-function tileHtml(k, v, small) {
-  return `<div class="tile"><span class="tk">${esc(k)}</span><span class="tv num">${v}</span>${small ? `<small>${small}</small>` : ""}</div>`;
+function tileHtml(k, v, small, more = "") {
+  return `<div class="tile"><span class="tk">${esc(k)}</span><span class="tv num">${v}</span>${small ? `<small>${small}</small>` : ""}${more}</div>`;
+}
+// Under the In progress tile, once there is history. Filled in place, so history arriving redraws nothing else.
+function renderOverallPace() {
+  const el = $("overallPace");
+  if (!el) return;
+  const minutes = S.stats.tiles.inprog.minutes;
+  const pace = minutes > 0 && S.hist ? overallPace(S.hist.days) : null;
+  el.textContent = pace === null ? "" : `At about ${fmtPaceH(pace)} h a week, that is ${fmtSpan(minutes / 60 / pace)}`;
+  el.hidden = pace === null;
 }
 function renderStats() {
   syncControls();
@@ -2064,10 +2149,12 @@ function renderStats() {
     tileHtml("Played 2 h or more", nf(t.played), pct(t.played) + " of the games"),
     tileHtml("Backlog length", t.backlogWithTime ? fmtHours(t.backlogHours) : "No data",
       `${lenName}; ${nf(t.backlogWithTime)} of ${nf(t.backlogGames)} backlog games have a time`),
-    ip.games ? tileHtml("In progress", `${nf(ip.games)} ${ip.games === 1 ? "game" : "games"}`, ipDetail) : "",
+    ip.games ? tileHtml("In progress", `${nf(ip.games)} ${ip.games === 1 ? "game" : "games"}`, ipDetail,
+      '<small id="overallPace" class="num" hidden></small>') : "",
     tileHtml("Median Metacritic", t.mcMedian === null ? "None" : String(Math.round(t.mcMedian * 10) / 10), `${nf(t.mcCount)} games have a score`),
     tileHtml("Median Steam review", t.rvMedian === null ? "None" : Math.round(t.rvMedian) + "%", `${nf(t.rvCount)} games with reviews`),
   ].join("");
+  renderOverallPace();
   $("statCards").innerHTML = STAT_CARDS.map((c) => {
     const dim = S.stats.dims[c.d];
     const cov = c.d === "lane" ? `Triaged: ${nf(dim.known)} of ${nf(dim.total)}` : c.d === "where" ? `Launched: ${nf(dim.total - ((dim.rows.find((r) => r.key === "unstarted") || { n: 0 }).n))} of ${nf(dim.total)}` : `${c.noun} known for ${nf(dim.known)} of ${nf(dim.total)}`;
@@ -2674,7 +2761,7 @@ async function bootServer() {
     if (S.chatOn && Number.isInteger(st.turns) && st.turns > 0) S.chatTurns = st.turns;
   } catch (e) { S.chatOn = false; }
   renderPill();
-  if (MODE === "stats") { await loadHistory(); renderTrend(); }
+  if (MODE === "stats") { await loadHistory(); renderTrend(); renderOverallPace(); }
   if (MODE === "ask") renderChat();
   else if (MODE === "list" && S.chatOn) renderList();   // the empty list's "Ask instead" link
   initRefresh();
