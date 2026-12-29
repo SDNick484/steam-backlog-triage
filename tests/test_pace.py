@@ -76,6 +76,18 @@ const long = { days: [{ date: "2026-10-01", play: { "620": 0 } }, ...log.days] }
 assert.equal(paceFor({ appid: 620, playtime2w: 999, ...played }, long, T), 120);
 """)
 
+    def test_28_days_of_log_is_enough(self):
+        self.js(r"""
+const month = { days: [{ date: "2026-11-15", play: { "620": 840 } }, { date: "2026-12-13", play: { "620": 1320 } }] };
+assert.equal(paceFor({ appid: 620, playtime2w: 999, ...played }, month, T), 120);
+""")
+
+    def test_the_floor_is_30_minutes_a_week(self):
+        self.js(r"""
+assert.equal(paceFor({ appid: 620, playtime2w: 60, ...played }, null, T), 30);
+assert.equal(paceFor({ appid: 620, playtime2w: 59.8, ...played }, null, T), null);
+""")
+
     def test_a_malformed_day_is_dropped(self):
         self.js(r"""
 const bad = { days: [null, { date: "2026-10-30" }, { date: "2026-10-31", play: [1] }, { date: "soon", play: {} },

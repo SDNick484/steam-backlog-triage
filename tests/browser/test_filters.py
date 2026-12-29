@@ -531,6 +531,28 @@ class PaceOnTheShelf(ContinueShelfBase):
         self.assertEqual(len(asked), 1)
         self.assertEqual(self.problems, [])
 
+    def test_a_refreshed_library_asks_for_the_log_again(self):
+        page = self.paced(pace_library())
+        self.context.route("**/api/export", lambda route: route.fulfill(status=202, content_type="application/json",
+                                                                       body="{}"))
+        self.context.route("**/api/export/status", lambda route: route.fulfill(
+            status=200, content_type="application/json",
+            body=json.dumps({"state": "succeeded", "libraryChanged": True})))
+        with self.context.expect_event("requestfinished", lambda r: r.url.endswith("/api/play-history"), timeout=5000):
+            page.click("#refreshBtn")
+        self.assertEqual(self.problems, [])
+
+    def test_a_library_only_in_this_tab_drops_the_log(self):
+        lib = pace_library()
+        page = self.paced(lib)
+        page.wait_for_selector("#cont .cont-pace")
+        self.context.route("**/api/library", lambda route: route.fulfill(status=500, body=""))
+        page.set_input_files("#fileInput", files=[{"name": "steam_backlog.json", "mimeType": "application/json",
+                                                   "buffer": json.dumps(lib).encode()}])
+        page.wait_for_function("document.body.textContent.includes('only loaded in this tab')")
+        self.assertEqual(self.shelf(page)[0], "Paced")
+        self.assertEqual(page.locator("#cont .cont-pace").count(), 0)
+
     def test_an_empty_shelf_asks_for_no_log(self):
         asked = []
         self.serve(fresh_library(drop=("lastPlayed",)))

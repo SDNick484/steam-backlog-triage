@@ -4,6 +4,7 @@ steam_backlog_export.py - export your Steam library for the Backlog Triage dashb
 
 What it collects for every game you own:
   * name, total playtime, Steam Deck playtime, last-played time   (Steam Web API)
+  * playtime in the last two weeks, for the pace forecast         (Steam Web API)
   * Steam Deck compatibility: Verified / Playable / Unsupported     (Steam store)
   * HowLongToBeat main / main+extra / completionist hours           (optional, howlongtobeatpy)
   * genres, Metacritic score, release year, controller support     (optional, --details)

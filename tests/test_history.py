@@ -481,6 +481,17 @@ class PlayLogTest(unittest.TestCase):
         self.assertEqual(read_lines(path)[-1], {"date": "2026-12-08", "play": {"620": 250, "400": 45}})
         self.assertFalse(backlog_server.PlayLog(str(path)).record("2026-12-09", {620: 250, 400: 45, 70: 30}))
 
+    def test_a_log_deleted_or_emptied_underneath_gets_a_whole_baseline_again(self):
+        for name, damage in (("deleted", lambda: self.path.unlink()), ("emptied", lambda: self.path.write_bytes(b""))):
+            with self.subTest(name):
+                self.path.unlink(missing_ok=True)
+                log = backlog_server.PlayLog(str(self.path))
+                log.record("2026-12-01", {620: 100, 400: 45, 70: 30, 80: 0})
+                damage()
+                self.assertTrue(log.record("2026-12-02", {620: 130, 400: 45, 70: 30, 80: 0}))
+                self.assertEqual(read_lines(self.path),
+                                 [{"date": "2026-12-02", "play": {"620": 130, "400": 45, "70": 30}}])
+
     def test_an_unchanged_record_reads_no_file(self):
         self.log.record("2026-12-01", {620: 100})
         os.unlink(self.path)
@@ -609,6 +620,16 @@ class PlayLogWiring(unittest.TestCase):
                 contextlib.redirect_stderr(err):
             self.app()
         self.assertEqual(err.getvalue(), "history: could not write play_log.jsonl: read-only\n")
+
+    def test_a_library_that_cannot_be_read_as_numbers_does_not_stop_the_server(self):
+        atomic_write_json(self.tmp / "steam_backlog.json",
+                          {"games": [{"appid": 620, "name": "A", "playtime": int("9" * 400)}]})
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.app()
+        self.assertEqual(len(err.getvalue().splitlines()), 1)
+        self.assertTrue(err.getvalue().startswith("play log: could not write the baseline: "), err.getvalue())
+        self.assertFalse(self.path.exists())
 
 
 class PlayLogHttp(unittest.TestCase):

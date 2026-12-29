@@ -740,6 +740,11 @@ class PlayHistory(Base):
         self.assertEqual((r.status, r.json()), (200, {"since": None, "days": []}))
         self.assertFalse((self.srv.data / "play_log.jsonl").exists(), "reading writes nothing")
 
+    def test_a_log_that_cannot_be_read_is_the_empty_body(self):
+        (self.srv.data / "play_log.jsonl").mkdir()
+        r = self.srv.get("/api/play-history")
+        self.assertEqual((r.status, r.json()), (200, {"since": None, "days": []}))
+
     def test_lines_older_than_the_window_arrive_folded_into_one(self):
         today = datetime.date.today().isoformat()
         log = "".join(json.dumps({"date": d, "play": p}) + "\n" for d, p in (

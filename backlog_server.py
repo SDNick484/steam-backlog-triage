@@ -17,8 +17,8 @@ Standard library only. Serves:
   PUT  /api/prefs       {"weights": {"deck": 1.5}}  (body required; absent keys reset to 1, {"weights": {}} resets all; max 4 KB)
   GET  /api/history     {"days": [...], "lanes": [...]}: one row of counts per day (history.jsonl) and every
                         lane change (lane_log.jsonl), oldest first; read-only, the server writes both files
-  GET  /api/play-history    {"since": date or null, "days": [{"date": ..., "play": {appid: minutes}}]}: the play
-                        log's last 63 days, older lines folded into one; read-only
+  GET  /api/play-history {"since": date or null, "days": [{"date": ..., "play": {appid: minutes}}]}: the play
+                         log's last 63 days, older lines folded into one; read-only
   PUT  /api/order       {"order": [620, 1145360, ...]}  (a list of distinct app ids)
   POST /api/export      start a library export (run-export.sh) in the background
   GET  /api/export/status   the running or last export: state, phase, progress, recent log lines
@@ -348,6 +348,11 @@ class PlayLog:
         if not changed:
             return False
         lines = self._lines()
+        if not lines:  # deleted or emptied since it was last logged: start again with a whole baseline
+            self._last.clear()
+            changed = {str(a): m for a, m in playtimes.items() if m > 0}
+            if not changed:
+                return False
         if lines and date <= lines[-1]["date"]:
             date = lines[-1]["date"]
             lines[-1]["play"].update(changed)
@@ -433,11 +438,15 @@ class App:
         self._hist_mu = threading.Lock()
         self._hist_etag: str | None = self._library_etag_or_none()
         # The one write at startup: a play log that doesn't exist yet gets its baseline from the cached library.
+        # Best effort: a library that can't be turned into numbers must not stop the server from starting.
         if not self.play_log.exists():
-            games = self.games_cached()
-            if games is not None:
-                with self.lock:
-                    self._record_play(games)
+            try:
+                games = self.games_cached()
+                if games is not None:
+                    with self.lock:
+                        self._record_play(games)
+            except Exception as e:
+                sys.stderr.write(f"play log: could not write the baseline: {e}\n")
 
     def _library_etag_or_none(self) -> str | None:
         try:

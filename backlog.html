@@ -690,7 +690,7 @@ const S = {
   yearStep: 1,               // statistics: 1 = by year, 10 = by decade
   hist: null,                // api/history: { days, lanes } (self-hosted, stats view), null when unavailable
   playLog: null,             // api/play-history: { since, days } (self-hosted, list view), null when unavailable
-  playAsked: false,          // the play log is asked for once a load of the page
+  playAsked: false,          // the play log is asked for once per installed library
   trendRange: "365",         // statistics Trend: "90", "365" or "all"
   trendOpen: new Map(),      // Trend details elements the person opened or closed
   trendW: 0,
@@ -1390,6 +1390,8 @@ function setLibrary(games, source, meta) {
   S.byId = new Map(games.map((g) => [g.appid, g]));
   S.source = source;
   S.meta = meta || null;
+  S.playAsked = false;                          // a new library: ask for the log again
+  if (source !== "server") S.playLog = null;    // the server's log belongs to the server's library only
   S.shown = PAGE;
   render();
   renderHealth();
