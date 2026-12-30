@@ -21,9 +21,9 @@ env:
   # The MCP server repo (SDNick484/mcp-server-steam-backlog) holds the contract tests that run against this
   # repo's backlog_server.py. Pinned to a commit so a change over there can't turn this repo's CI red on its own;
   # the weekly run (contract-against-mcp-main) checks the moving target. Bump it when the contract changes.
-  # Currently 178bb54: MCP main after PR #8 (vendored backlog_query.py, backlog_get_stats, contract section 6.8).
+  # Currently c9bfa97: MCP main after PR #36 (backlog_query.py vendored at 5fc07d4, time left in the tools).
   MCP_REPO: SDNick484/mcp-server-steam-backlog
-  MCP_PINNED_REF: 178bb54fbf7f25f4f54ab8b10574d72fa2084cee
+  MCP_PINNED_REF: c9bfa979360192385274b1062a7623c4626d6f55
 
 jobs:
   # Server routes, export endpoints, the exporter against a mock Steam, run-export.sh, the privacy scanner's own
