@@ -71,6 +71,7 @@ REVIEWS_MAX_FAILURES = 5  # failures in a row before the reviews step gives up f
 HLTB_INTERVAL = 2.2  # seconds between HLTB searches: the site refuses more than about 30 a minute (429, then 403)
 HLTB_REFUSED_WAIT = 65.0  # seconds to wait after a refused search: the limit resets within a minute
 HLTB_MAX_FAILURES = 5  # games in a row that fail before the HLTB step gives up for this run
+HLTB_NAMES_SINCE = 1798761600  # 2027-01-01: when hltb_queries() last changed; older empty answers are tried again
 TAGS_MAX = 10  # user tags kept per game: Steam's own order, which is by vote weight
 TAGS_BATCH = 50  # app ids per GetItems call (the store answers 200 and refuses 400)
 TAGS_INTERVAL = 1.6  # seconds between tag requests, as for store details
@@ -438,19 +439,28 @@ def update_tags(appids: list[int], cache: "Cache", limiter: RateLimiter) -> None
 
 _TRADEMARKS = re.compile(r"[™®©]")
 _EDITION = re.compile(
-    r"\s*[-:]?\s*\b(game of the year|goty|definitive|complete|enhanced|remastered|anniversary|"
+    r"\s*[-\u2013\u2014:]?\s*\b(game of the year|goty|definitive|complete|enhanced|remastered|anniversary|"
     r"director'?s cut|deluxe|ultimate|gold|special|standard)\b.*$",
     re.IGNORECASE,
 )
+_YEAR = re.compile(r"\s*\(((?:19|20)\d\d)\)$")
 
 
-def hltb_query_names(name: str) -> list[str]:
+def hltb_queries(name: str) -> list[tuple[str, int | None]]:
+    """The names to search for, best first: Steam's own, then without an edition or a year at the end. A year that was
+    taken off comes with the name, because a remake often has the same one: "Dead Space (2008)", "Dead Space"."""
     base = _TRADEMARKS.sub("", name).strip()
-    names = [base]
-    trimmed = _EDITION.sub("", base).strip()
-    if trimmed and trimmed != base:
-        names.append(trimmed)
-    return names
+    trimmed, year = _EDITION.sub("", base).strip(), None
+    m = _YEAR.search(trimmed)
+    if m:
+        trimmed, year = trimmed[:m.start()], int(m[1])
+    return [(base, None)] + ([(trimmed, year)] if trimmed and trimmed != base else [])
+
+
+def hltb_due(cache: Cache, appid: int, name: str) -> bool:
+    """Look this game up now? Yes without a fresh answer, or when the answer is empty and predates its other name."""
+    e = cache.get("hltb", appid, TTL_HLTB)
+    return e is None or (not e["v"] and e["t"] < HLTB_NAMES_SINCE and len(hltb_queries(name)) > 1)
 
 
 def search_hltb(hltb, query: str, limiter: RateLimiter) -> list | None:
@@ -471,7 +481,7 @@ def fetch_hltb(hltb, name: str, limiter: RateLimiter) -> dict | None:
     """Return {'main','extra','complete','match'} in hours, {} when nothing matched well, or None when a request
     failed. The caller must not cache None: it would replace a time we already have."""
     best = None
-    for query in hltb_query_names(name):
+    for query, year in hltb_queries(name):
         if not query:  # the library also returns None for an empty name
             continue
         try:
@@ -483,6 +493,8 @@ def fetch_hltb(hltb, name: str, limiter: RateLimiter) -> dict | None:
             log(f"  HLTB refused {name!r} again; keeping what is cached")
             return None
         for r in results:
+            if year and r.release_world != year:
+                continue
             if best is None or r.similarity > best.similarity:
                 best = r
         if best is not None and best.similarity >= 0.85:
@@ -820,7 +832,7 @@ def run(args: argparse.Namespace, track: RunTracker) -> None:
             else:
                 track.stage = "hltb"
                 hltb = HowLongToBeat()
-                todo = [a for a in appids if cache.get("hltb", a, TTL_HLTB) is None]
+                todo = [a for a in appids if hltb_due(cache, a, names[a])]
                 if not todo:
                     log("HowLongToBeat: everything cached.")
                 else:
@@ -834,6 +846,10 @@ def run(args: argparse.Namespace, track: RunTracker) -> None:
                     if res is None:
                         failed += 1
                     else:
+                        known = cache.get("hltb", appid, 10**6)
+                        if not res and known and known["v"]:  # Steam renames games; their length stays
+                            log(f"  HLTB no longer finds {names[appid]!r}; keeping its time")
+                            res = known["v"]
                         cache.put("hltb", appid, res)
                     if streak.record(res is not None):
                         log(f"  HLTB keeps failing ({HLTB_MAX_FAILURES} games in a row; their site may have changed, or "
