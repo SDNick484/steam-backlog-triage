@@ -227,7 +227,9 @@ class HowLongToBeat:
             raise RuntimeError("down")
         if step is None:
             return None
-        return [SimpleNamespace(similarity=1.0, main_story=h, main_extra=0, completionist=0, game_name=name) for h in step]
+        rows = [h if isinstance(h, list) else [h, 0] for h in step]  # hours, or [hours, release year]
+        return [SimpleNamespace(similarity=1.0, main_story=h, main_extra=0, completionist=0, game_name=name,
+                                release_world=y) for h, y in rows]
 """
     OLD = 1_600_000_000  # long expired, so the game is looked up again
 
@@ -284,6 +286,43 @@ class HowLongToBeat:
         self.mock.games = [{"appid": 2009, "name": "Test Game Echo Deluxe Edition", "playtime_forever": 1}]
         self.run_hltb({"Test Game Echo Deluxe Edition": [[]], "Test Game Echo": [None]}, {"2009": self.entry(9)})
         self.assertEqual(self.times(), {2009: 9.0})
+
+    def one_game(self, name: str, plan: dict, cached: dict | None = None):
+        self.mock.games = [{"appid": 2009, "name": name, "playtime_forever": 1}]
+        self.run_hltb(plan, {"2009": cached} if cached else None)
+        return self.times()[2009]
+
+    def test_an_edition_after_a_long_dash_is_dropped(self):
+        for dash in "\u2013\u2014":
+            with self.subTest(dash=dash):
+                self.assertEqual(self.one_game(f"Test Game Echo {dash} Remastered", {"Test Game Echo": [[51]]},
+                                               self.entry(None)), 51.0)
+
+    def test_a_year_in_the_name_picks_the_release_of_that_year(self):
+        """A remake often has the same name, so the year has to match once it is out of the search."""
+        self.assertEqual(self.one_game("Test Game Echo (2008)", {"Test Game Echo": [[[9, 2023], [11, 2008]]]}), 11.0)
+
+    def test_a_year_no_release_has_is_no_match(self):
+        self.assertIsNone(self.one_game("Test Game Echo (2008)", {"Test Game Echo": [[[9, 2023]]]}))
+
+    def test_no_match_keeps_the_time_we_have(self):
+        """Steam renames games. The time is kept for another cache period, not looked up again on every run."""
+        self.assertEqual(self.one_game("Test Game Renamed", {}, self.entry(12.5)), 12.5)
+        kept = self.cache()["hltb"]["2009"]
+        self.assertEqual(kept["v"], self.entry(12.5)["v"])
+        self.assertGreater(kept["t"], self.OLD)
+
+    def test_an_empty_answer_from_before_the_name_rules_changed_is_tried_again(self):
+        since = exporter.HLTB_NAMES_SINCE
+        cache = exporter.Cache(str(self.dir / "none.json"), False)
+        for label, name, t, hours, due in (
+                ("another name to try", "Test Game Echo (2008)", since - 1, None, True),
+                ("already tried with the new rules", "Test Game Echo (2008)", since, None, False),
+                ("no other name to try", "Test Game Echo", since - 1, None, False),
+                ("has a time", "Test Game Echo (2008)", since - 1, 5, False)):
+            with self.subTest(label), mock.patch.object(exporter.time, "time", return_value=since + 60):
+                cache.data["hltb"] = {"2009": self.entry(hours, t)}
+                self.assertIs(exporter.hltb_due(cache, 2009, name), due)
 
     def test_lookups_stop_after_failures_in_a_row_even_late_in_the_run(self):
         self.mock.games = [{"appid": 3000 + i, "name": f"Late Game {i:02d}", "playtime_forever": 0} for i in range(12)]
